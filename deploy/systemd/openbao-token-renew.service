@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the OpenBao service tokens in /etc/agent-bridge
+After=openbao.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/root/agent-bridge/.env
+ExecStart=/root/agent-bridge/deploy/hal/openbao-renew-tokens.sh
+NoNewPrivileges=true

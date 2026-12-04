@@ -46,3 +46,11 @@ OpenBao（HAL，127.0.0.1，文件存储，自动解封）
 - 脚本用 `secrets-writer` 令牌（`/etc/agent-bridge/openbao-secrets-writer.token`，0600）：只能在 `kv/shared/*` 下新建和更新（patch，不覆盖同路径的其他键），不能读值、不能删除、碰不到 `sys/`。输出只有路径、键名和长度。
 - 写完在 agent-skills `secrets/inventory.yaml` 登记名字、用途和使用方。
 - 根令牌和恢复密钥离线保管，只在建策略、删密钥这类管理操作时用。
+
+## 6. 令牌续期（2026-12-04）
+
+服务令牌（`/etc/agent-bridge/openbao-*.token`）是周期令牌（`-period=768h`）：每次 `renew-self` 把剩余时间重置为一个周期，超过周期没续就永久失效，只能用根令牌重新签发。2026-12-02 两个令牌就这样过期，Control Plane 读不到任何密钥（摘要、审核模型、TokensAPI 工具全部 403，脱敏也失效）。
+
+- `openbao-token-renew.timer` 每天运行 `deploy/hal/openbao-renew-tokens.sh`，对目录里每个 `openbao-*.token` 调 `auth/token/renew-self`（default 策略即允许），只输出文件名和新的 TTL。`deploy/hal/deploy.sh` 安装并启用它。
+- 新增服务令牌照样放进该目录、命名为 `openbao-<使用方>.token`，就会被一起续期。
+- 续期失败时单元以失败退出，`systemctl status openbao-token-renew` / `journalctl -u openbao-token-renew` 可查。

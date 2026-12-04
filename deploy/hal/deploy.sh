@@ -25,6 +25,8 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 branch=main
 units=(agent-control-plane.service agent-bridge-hal.service)
+# Installed and enabled alongside the services, never restarted by a deploy.
+timers=(openbao-token-renew.timer)
 marker=${AGENT_BRIDGE_DEPLOYED_MARKER:-/var/lib/agent-bridge/deployed-commit}
 health_url=${AGENT_BRIDGE_HEALTH_URL:-http://127.0.0.1:8787/health}
 # Drop-in left by the retired release-symlink deploy; it pins the Bridge to /opt.
@@ -136,7 +138,7 @@ if ! build "$previous" "$target"; then
 fi
 
 reload=false
-for unit in "${units[@]}"; do
+for unit in "${units[@]}" "${timers[@]}" "${timers[@]/%.timer/.service}"; do
   cmp -s "deploy/systemd/$unit" "/etc/systemd/system/$unit" && continue
   install -m 0644 "deploy/systemd/$unit" "/etc/systemd/system/$unit"
   log "installed $unit"
@@ -149,6 +151,11 @@ for dropin in "${legacy_dropins[@]}"; do
   reload=true
 done
 "$reload" && systemctl daemon-reload
+for timer in "${timers[@]}"; do
+  systemctl is-enabled --quiet "$timer" && continue
+  systemctl enable --now "$timer"
+  log "enabled $timer"
+done
 # 0.7 replaced abctl (packages/cli) with /mcp/bridge; drop the link this script used to create.
 if [ "$(readlink /usr/local/bin/abctl 2>/dev/null)" = "$repo/packages/cli/bin/abctl" ]; then
   rm -f /usr/local/bin/abctl
