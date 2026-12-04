@@ -45,7 +45,7 @@ OpenBao（HAL，127.0.0.1，文件存储，自动解封）
 - 不允许把密钥的值贴进对话或打印出来再写入。
 - 脚本用 `secrets-writer` 令牌（`/etc/agent-bridge/openbao-secrets-writer.token`，0600）：只能在 `kv/shared/*` 下新建和更新（patch，不覆盖同路径的其他键），不能读值、不能删除、碰不到 `sys/`。输出只有路径、键名和长度。
 - 写完在 agent-skills `secrets/inventory.yaml` 登记名字、用途和使用方。
-- 根令牌和恢复密钥离线保管，只在建策略、删密钥这类管理操作时用。
+- 根令牌和恢复密钥按 §7 用主人的口令封存，只在建策略、删密钥这类管理操作时用。
 
 ## 6. 令牌续期（2026-12-04）
 
@@ -54,3 +54,12 @@ OpenBao（HAL，127.0.0.1，文件存储，自动解封）
 - `openbao-token-renew.timer` 每天运行 `deploy/hal/openbao-renew-tokens.sh`，对目录里每个 `openbao-*.token` 调 `auth/token/renew-self`（default 策略即允许），只输出文件名和新的 TTL。`deploy/hal/deploy.sh` 安装并启用它。
 - 新增服务令牌照样放进该目录、命名为 `openbao-<使用方>.token`，就会被一起续期。
 - 续期失败时单元以失败退出，`systemctl status openbao-token-renew` / `journalctl -u openbao-token-renew` 可查。
+
+## 7. 根令牌封存与应急提取（2026-12-04）
+
+要求（clown）：所有 AI 都停摆时，主人一条命令就能取出全部密钥，而且只有主人能取。agent 以 root 运行，机器上任何明文都挡不住它们，所以“只有主人”只能靠一个只有主人知道的口令。
+
+- **封存**：`scripts/openbao-escrow.sh`（主人交互运行一次）把 `bao operator init` 的输出（根令牌和恢复密钥）用口令加密成 `escrow.json.gpg`（gpg 对称加密 AES256，不经 gpg-agent 缓存），解密核对一致后删除明文。
+- **应急提取**：`ssh -t root@<主机> <仓库>/scripts/openbao-break-glass.sh`，输入口令，把 KV 里的全部密钥写成一个 0600 的 JSON 文件。不依赖任何 agent、Control Plane 或服务令牌，只需要 OpenBao 在运行。
+- **日常管理不用根令牌**：`token-issuer` 策略只能经 `auth/token/roles/service-issuer` 签发带 `control-plane`/`secrets-writer` 策略的周期令牌（孤儿令牌，不能带 root，不能写策略、不能读密钥），令牌在 `/etc/agent-bridge/openbao-token-issuer.token`，随 §6 每日续期。新服务要新策略时才需要主人解封根令牌。
+- 为什么不吊销根令牌：在静态封印下，OpenBao 2.x 默认关闭了用恢复密钥重新生成根令牌的未认证接口（`disable_unauthed_generate_root_endpoints`），吊销之后要改监听配置并重启才能拿回管理权限。封存一个永久有效的根令牌更简单，也满足“一条命令”。
