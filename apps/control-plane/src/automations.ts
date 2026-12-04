@@ -496,15 +496,24 @@ export class Automations {
       const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
       if (match) env[match[1]!] = match[2]!.replace(/^(['"])(.*)\1$/, "$2");
     }
-    return new Promise((done) => {
-      const child = spawn(interpreter ?? path, interpreter ? [path] : [], { cwd: script.cwd ?? task.dir, env, stdio: ["pipe", "pipe", "pipe"] });
-      let stdout = "", stderr = "";
+    return new Promise((resolveRun) => {
+      // Its own process group, so a timeout reaches the processes the script started too: killing only
+      // the shell left them holding stdout, and the run never closed.
+      const child = spawn(interpreter ?? path, interpreter ? [path] : [], { cwd: script.cwd ?? task.dir, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+      let stdout = "", stderr = "", settled = false;
+      const done = (result: { code: number; stdout: string; stderr: string }) => { if (!settled) { settled = true; clearTimeout(timeout); resolveRun(result); } };
+      const killGroup = (signal: NodeJS.Signals) => { try { process.kill(-child.pid!, signal); } catch { child.kill(signal); } };
       child.stdout.on("data", (chunk: Buffer) => { if (stdout.length < MAX_OUTPUT * 2) stdout += chunk.toString(); });
       child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4000); });
-      const timeout = setTimeout(() => { child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 5_000).unref(); }, (script.timeoutSec ?? 600) * 1_000);
+      const timeout = setTimeout(() => {
+        killGroup("SIGTERM");
+        setTimeout(() => killGroup("SIGKILL"), 5_000).unref();
+        // A process that left the group may still hold the pipes; the run ends regardless.
+        setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); done({ code: 128, stdout: clip(stdout), stderr: `${stderr}\n(timeout)` }); }, 10_000).unref();
+      }, (script.timeoutSec ?? 600) * 1_000);
       timeout.unref();
-      child.on("error", (error) => { clearTimeout(timeout); done({ code: -1, stdout, stderr: error.message }); });
-      child.on("close", (code, signal) => { clearTimeout(timeout); done({ code: code ?? (signal ? 128 : -1), stdout: clip(stdout), stderr: signal ? `${stderr}\n(${signal})` : stderr }); });
+      child.on("error", (error) => done({ code: -1, stdout, stderr: error.message }));
+      child.on("close", (code, signal) => done({ code: code ?? (signal ? 128 : -1), stdout: clip(stdout), stderr: signal ? `${stderr}\n(${signal})` : stderr }));
       // A script that exits without reading its input closes the pipe first; that is not an error.
       child.stdin.on("error", () => undefined);
       child.stdin.end(JSON.stringify(payload));

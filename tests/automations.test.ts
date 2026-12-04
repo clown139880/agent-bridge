@@ -101,6 +101,19 @@ test("a due script runs once, its output is delivered, [SILENT] and failures are
   } finally { f.close(); }
 });
 
+test("a timeout ends a script whose child still holds its output", async () => {
+  const f = fixture({
+    "ops/hang/automation.yaml": "title: 卡住\ntrigger:\n  schedule: { everyMinutes: 30 }\nscript: { path: hang.sh, timeoutSec: 1 }\n",
+    // The shell waits on a child that inherited stdout; killing only the shell used to leave the run open forever.
+    "ops/hang/hang.sh": "#!/bin/sh\necho started\nsleep 300\n",
+  });
+  try {
+    f.advance(30 * 60_000); f.automations.tick();
+    await settle(() => f.automations.runs("hang")[0]?.status === "failed", 10_000);
+    assert.match(String(f.automations.runs("hang")[0]!.error), /SIGTERM|timeout/);
+  } finally { f.close(); }
+});
+
 test("a signed webhook renders its template once; a redelivery and a bad signature do not run", async () => {
   const f = fixture({ "velvet-room/gen-done/automation.yaml": "title: 出片\ntrigger:\n  webhook: { secretRef: HOOK_GEN, template: \"✅ {message}\" }\ndeliver: [\"matrix:!velvet:x\"]\n" },
     { secrets: "HOOK_GEN=tok-1\n" });
