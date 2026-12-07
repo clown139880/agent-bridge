@@ -54,6 +54,7 @@ OpenBao（HAL，127.0.0.1，文件存储，自动解封）
 - `openbao-token-renew.timer` 每天运行 `deploy/hal/openbao-renew-tokens.sh`，对目录里每个 `openbao-*.token` 调 `auth/token/renew-self`（default 策略即允许），只输出文件名和新的 TTL。`deploy/hal/deploy.sh` 安装并启用它。
 - 新增服务令牌照样放进该目录、命名为 `openbao-<使用方>.token`，就会被一起续期。
 - 续期失败时单元以失败退出，`systemctl status openbao-token-renew` / `journalctl -u openbao-token-renew` 可查。
+- 那次各处只是各自降级、写一条 warn，没人收到提醒。现在 `SecretStore` 一遇到 401/403（令牌被拒，不含 404）就向运营房间发一条 alert，令牌仍被拒时每 6 小时再发一次，恢复后发一条“已恢复”。
 
 ## 7. 根令牌封存与应急提取（2026-12-04）
 

@@ -216,7 +216,13 @@ export class ControlPlane {
     if (options.messages) this.messages = new AgentMessagePublisher(store, this.controlStore, options.messages,
       { relayed: (sessionId) => this.conversations.relays(sessionId) });
     const operator = options.noticeTarget ?? { connector: "app", roomId: "operator", threadId: "" };
-    const tools = this.toolReviewer = model && options.review?.tools ? toolReviewer(model) : undefined;
+    if (secrets) secrets.onAuth = (state, detail) => {
+      log.warn({ state, detail }, "OpenBao token state changed");
+      this.controlStore.createNotice({ ...operator, source: "control-plane", ...(state === "refused"
+        ? { level: "alert", text: `🔐 OpenBao 拒绝了控制面的令牌（${detail}）\n所有密钥都读不到：审核、标题、每日总结和工具调用会降级或失败。令牌可能过期或被吊销，见 docs/secrets-design.zh.md §6` }
+        : { level: "notice", text: `🔓 OpenBao 令牌已恢复（${detail}）` }) });
+    };
+    const tools =this.toolReviewer = model && options.review?.tools ? toolReviewer(model) : undefined;
     if (tools && model) {
       this.approvalReviewer = approvalReviewer(model);
       this.learnRule = (summary, what, where) => learnRule(model, summary, what, where);

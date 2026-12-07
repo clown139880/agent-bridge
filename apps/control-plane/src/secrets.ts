@@ -9,12 +9,20 @@ export interface SecretStoreOptions {
   /** KV v2 mount, `kv` by default. */
   mount?: string;
   cacheMs?: number;
+  /** How often a token that keeps being refused is reported again; 6 hours by default. */
+  repeatMs?: number;
 }
+
+/** A refused token stops every secret at once, so it is reported, not just logged by each reader. */
+export type SecretAuthReport = (state: "refused" | "recovered", detail: string) => void;
 
 export class SecretStore {
   private readonly cache = new Map<string, { at: number; data: Record<string, string> }>();
+  private refusedSince?: number;
+  private reportedAt?: number;
+  onAuth?: SecretAuthReport;
 
-  constructor(private readonly options: SecretStoreOptions) {}
+  constructor(private readonly options: SecretStoreOptions, private readonly now: () => number = Date.now) {}
 
   /** All keys at `path` (e.g. `shared/home-assistant`). Throws when the path is missing or unreadable. */
   async read(path: string): Promise<Record<string, string>> {
@@ -23,6 +31,7 @@ export class SecretStore {
     const token = readFileSync(this.options.tokenFile, "utf8").trim();
     const url = `${this.options.address.replace(/\/$/, "")}/v1/${this.options.mount ?? "kv"}/data/${path.split("/").map(encodeURIComponent).join("/")}`;
     const response = await fetch(url, { headers: { "x-vault-token": token }, signal: AbortSignal.timeout(5_000) });
+    this.observe(response.status, `secret ${path}`);
     if (!response.ok) throw new Error(`secret ${path}: HTTP ${response.status}`);
     const body = await response.json() as { data?: { data?: Record<string, unknown> } };
     const data = Object.fromEntries(Object.entries(body.data?.data ?? {}).map(([key, value]) => [key, String(value)]));
@@ -61,6 +70,7 @@ export class SecretStore {
     const token = readFileSync(this.options.tokenFile, "utf8").trim(), mount = this.options.mount ?? "kv";
     const response = await fetch(`${this.options.address.replace(/\/$/, "")}/v1/${mount}/metadata/${prefix}?list=true`,
       { headers: { "x-vault-token": token }, signal: AbortSignal.timeout(5_000) });
+    this.observe(response.status, `list ${prefix}`);
     if (!response.ok) throw new Error(`list ${prefix}: HTTP ${response.status}`);
     const keys = ((await response.json()) as { data?: { keys?: string[] } }).data?.keys ?? [];
     const values: Record<string, string> = {};
@@ -68,6 +78,22 @@ export class SecretStore {
       for (const [name, value] of Object.entries(await this.read(`${prefix}/${key}`))) values[`${prefix}/${key}#${name}`] = value;
     }
     return values;
+  }
+
+  /** 401/403 means the token itself is refused (expired or revoked); a missing path (404) is not. */
+  private observe(status: number, what: string): void {
+    const at = this.now();
+    if (status === 401 || status === 403) {
+      this.refusedSince ??= at;
+      if (this.reportedAt !== undefined && at - this.reportedAt < (this.options.repeatMs ?? 6 * 3_600_000)) return;
+      this.reportedAt = at;
+      this.onAuth?.("refused", `${what}: HTTP ${status}`);
+    } else if (status < 400 && this.refusedSince !== undefined) {
+      const since = this.refusedSince;
+      this.refusedSince = undefined;
+      this.reportedAt = undefined;
+      this.onAuth?.("recovered", `refused since ${new Date(since).toISOString()}`);
+    }
   }
 
   /** Every secret value currently cached, for redacting them from output. */
