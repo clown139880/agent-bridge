@@ -335,7 +335,15 @@ export class ControlPlane {
     this.calls?.start();
     // Secret values never reach stored history or notices; refreshed hourly so a rotated key is covered.
     if (this.secrets) {
-      const refresh = () => void this.secrets!.all().then(setRedactedSecrets, (error) => log.warn({ error: String(error) }, "Unable to load secrets for redaction"));
+      // OpenBao can be slow right after a restart; a failed load retries in a minute, not an hour unredacted.
+      let retry: NodeJS.Timeout | undefined;
+      const refresh = (): void => {
+        clearTimeout(retry);
+        void this.secrets!.all().then(setRedactedSecrets, (error) => {
+          log.warn({ error: String(error) }, "Unable to load secrets for redaction; retrying in a minute");
+          retry = setTimeout(refresh, 60_000).unref();
+        });
+      };
       refresh();
       setInterval(refresh, 3_600_000).unref();
     }
