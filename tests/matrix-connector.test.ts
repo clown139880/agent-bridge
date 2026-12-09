@@ -60,6 +60,8 @@ test("single line breaks stay line breaks, so a URL on its own line is not glued
 
 test("commands and mention text parse like the client sends them", () => {
   assert.deepEqual(command("!new claude"), { name: "new", args: ["claude"] });
+  assert.deepEqual(command("!new claude opus 4.5\n帮我看看\n日志"), { name: "new", args: ["claude", "opus", "4.5"], rest: "帮我看看\n日志" });
+  assert.deepEqual(command("!new\n内容"), { name: "new", args: [], rest: "内容" }, "a line after `!new` is the message, not its arguments");
   assert.deepEqual(command("/bind repo-app hal:/root/app"), { name: "bind", args: ["repo-app", "hal:/root/app"] });
   assert.equal(command("new idea"), undefined);
   assert.equal(withoutMention("Megumi: 看一下", "@bot:example.org", "Megumi"), "看一下");
@@ -116,6 +118,24 @@ test("@ in the main timeline opens a parallel session answered in a thread; outp
   assert.equal(replies.length, 1);
   assert.match(replies[0]!.content.body, /^线程里的答复\n\n— pi/);
   assert.equal(replies[0]!.content["m.relates_to"].event_id, threadId);
+});
+
+test("@ with !new and lines after it opens a thread on the named agent and model and sends the lines at once", async () => {
+  const h = harness();
+  h.text("@bot:example.org !new pi qwen uncensored\n帮我看看日志", { "m.mentions": { user_ids: ["@bot:example.org"] } }); await tick();
+  const put = h.calls.find((call) => call.method === "PUT")!;
+  assert.equal(put.body.agent, "pi");
+  assert.ok(put.body.threadId, "the agent is the thread's, not the main timeline's");
+  const create = h.calls.find((call) => call.path === "/sessions")!;
+  assert.equal(create.body.input, "帮我看看日志");
+  assert.equal(create.body.model, "modeldeck/qwen3.8-27b-uncensored");
+  assert.equal(h.bindings.get(put.body.threadId), "s1");
+  assert.match(h.sent.find((item) => item.type === "m.room.message")!.content.body, /^好的，用 pi 开新会话，模型 modeldeck\/qwen3\.8-27b-uncensored。/);
+
+  // A model that is not settled holds the message back rather than send it on another model.
+  h.text("@bot:example.org !new qwen\n另一件事", { "m.mentions": { user_ids: ["@bot:example.org"] } }); await tick();
+  assert.equal(h.calls.filter((call) => call.path === "/sessions").length, 1);
+  assert.match(h.sent.filter((item) => item.type === "m.room.message").at(-1)!.content.body, /后面的内容没有发出/);
 });
 
 test("an approval is asked in its conversation and answered with the offered option by reaction", async () => {

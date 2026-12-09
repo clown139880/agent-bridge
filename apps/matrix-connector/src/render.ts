@@ -68,9 +68,14 @@ export function split(text: string, limit = 6_000): string[] {
   return pieces;
 }
 
-export interface Command { name: "new" | "stop" | "status" | "help" | "bind" | "model"; args: string[] }
+export interface Command { name: "new" | "stop" | "status" | "help" | "bind" | "model"; args: string[];
+  /** `!new`'s lines after the first: the new session's first message. */
+  rest?: string }
 export function command(text: string): Command | undefined {
-  const found = /^[!/](new|stop|status|help|bind|model)(?:\s+(.*))?$/is.exec(text.trim());
+  const [line = "", ...lines] = text.trim().split("\n");
+  const opening = /^[!/]new(?:\s+(.*))?$/i.exec(line.trim()), rest = lines.join("\n").trim();
+  if (opening) return { name: "new", args: (opening[1] ?? "").trim().split(/\s+/).filter(Boolean), ...(rest ? { rest } : {}) };
+  const found = /^[!/](stop|status|help|bind|model)(?:\s+(.*))?$/is.exec(text.trim());
   return found ? { name: found[1]!.toLowerCase() as Command["name"], args: (found[2] ?? "").trim().split(/\s+/).filter(Boolean) } : undefined;
 }
 

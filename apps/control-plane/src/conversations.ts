@@ -15,7 +15,7 @@ export interface Conversation {
   threadId: string;
   /** The session this conversation continues; null until its next message starts one. */
   sessionId: string | null;
-  /** Agent for the room's next new session: the last one used, pi at first. */
+  /** Agent for the conversation's next new session: the last one used, pi at first. A thread keeps its own, else takes the room's. */
   agent: ConversationAgent;
   scope: { id: string; title: string } | null;
   /** Where a new session runs, from the scope's bound locations or its repository's sessions. */
@@ -44,6 +44,9 @@ export class Conversations {
       INSERT OR IGNORE INTO conversation_sessions SELECT session_id,connector,room_id,updated_at
         FROM conversation_threads WHERE session_id IS NOT NULL;
     `);
+    // A thread (a parallel session opened with @) chooses its agent apart from the room's main timeline.
+    if (!(store.db.prepare("PRAGMA table_info(conversation_threads)").all() as Array<{ name: string }>).some((c) => c.name === "agent"))
+      store.db.exec("ALTER TABLE conversation_threads ADD COLUMN agent TEXT");
   }
 
   list(connector: string): Array<{ roomId: string; threadId: string; sessionId: string }> {
@@ -53,11 +56,11 @@ export class Conversations {
   }
 
   get(connector: string, roomId: string, threadId = ""): Conversation {
-    const thread = this.store.db.prepare("SELECT session_id FROM conversation_threads WHERE connector=? AND room_id=? AND thread_id=?")
-      .get(connector, roomId, threadId) as { session_id: string | null } | undefined;
+    const thread = this.store.db.prepare("SELECT session_id,agent FROM conversation_threads WHERE connector=? AND room_id=? AND thread_id=?")
+      .get(connector, roomId, threadId) as { session_id: string | null; agent: ConversationAgent | null } | undefined;
     const room = this.store.db.prepare("SELECT agent FROM conversation_rooms WHERE connector=? AND room_id=?")
       .get(connector, roomId) as { agent: ConversationAgent } | undefined;
-    const agent = room?.agent ?? DEFAULT_AGENT;
+    const agent = (threadId ? thread?.agent : undefined) ?? room?.agent ?? DEFAULT_AGENT;
     let sessionId = thread?.session_id ?? null;
     const session = sessionId ? this.store.session(sessionId) : undefined;
     if (sessionId && !session) sessionId = null; // deleted elsewhere: the next message starts a new one
@@ -74,16 +77,23 @@ export class Conversations {
     return { ...base, scope: { id: scope.id, title: scope.title }, target, ...(target ? {} : { problem: "scope_has_no_workspace" as const }) };
   }
 
-  /** `sessionId: null` is `new`: the room's next message starts a session with `agent`. */
+  /**
+   * `sessionId: null` is `new`: the conversation's next message starts a session with `agent`. A thread's agent is its own;
+   * only the main timeline's sets the room's.
+   */
   set(connector: string, roomId: string, threadId: string, change: { sessionId?: string | null; agent?: ConversationAgent }): Conversation {
     const now = Date.now();
+    const chooseAgent = (agent: ConversationAgent) => threadId
+      ? this.store.db.prepare(`INSERT INTO conversation_threads(connector,room_id,thread_id,session_id,updated_at,agent) VALUES(?,?,?,NULL,?,?)
+        ON CONFLICT(connector,room_id,thread_id) DO UPDATE SET agent=excluded.agent,updated_at=excluded.updated_at`).run(connector, roomId, threadId, now, agent)
+      : this.store.db.prepare(`INSERT INTO conversation_rooms VALUES(?,?,?,?)
+        ON CONFLICT(connector,room_id) DO UPDATE SET agent=excluded.agent,updated_at=excluded.updated_at`).run(connector, roomId, agent, now);
     this.store.transaction(() => {
-      if (change.agent) this.store.db.prepare(`INSERT INTO conversation_rooms VALUES(?,?,?,?)
-        ON CONFLICT(connector,room_id) DO UPDATE SET agent=excluded.agent,updated_at=excluded.updated_at`).run(connector, roomId, change.agent, now);
+      if (change.agent) chooseAgent(change.agent);
       if (change.sessionId !== undefined) {
         // A session reports to one conversation: binding it here detaches it from any other.
         if (change.sessionId) this.store.db.prepare("UPDATE conversation_threads SET session_id=NULL,updated_at=? WHERE session_id=?").run(now, change.sessionId);
-        this.store.db.prepare(`INSERT INTO conversation_threads VALUES(?,?,?,?,?)
+        this.store.db.prepare(`INSERT INTO conversation_threads(connector,room_id,thread_id,session_id,updated_at) VALUES(?,?,?,?,?)
           ON CONFLICT(connector,room_id,thread_id) DO UPDATE SET session_id=excluded.session_id,updated_at=excluded.updated_at`)
           .run(connector, roomId, threadId, change.sessionId, now);
         // Remember the room's scope even after `new` detaches the session, for its bootstrap on resume.
@@ -92,8 +102,7 @@ export class Conversations {
           .run(change.sessionId, connector, roomId, now);
         // A setup session in an unbound room does not choose the agent of the room's own sessions.
         const agent = change.sessionId && this.bound(connector, roomId) ? AGENT_TYPES[String(this.store.session(change.sessionId)?.agent)] : undefined;
-        if (agent && !change.agent) this.store.db.prepare(`INSERT INTO conversation_rooms VALUES(?,?,?,?)
-          ON CONFLICT(connector,room_id) DO UPDATE SET agent=excluded.agent,updated_at=excluded.updated_at`).run(connector, roomId, agent, now);
+        if (agent && !change.agent) chooseAgent(agent);
       }
     });
     return this.get(connector, roomId, threadId);

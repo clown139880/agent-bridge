@@ -90,6 +90,9 @@ test("a room's scope picks the workspace; the room keeps one session until new, 
 
     conversation = (await f.call("PUT", room, { threadId: "$root", sessionId: null, agent: "claude" })).body;
     assert.equal(conversation.sessionId, null); assert.equal(conversation.agent, "claude");
+    assert.deepEqual(conversation.target, { workerId: "claude@hal", workspace: "/root/repo" }, "a thread's new session runs its own agent");
+    assert.equal((await f.call("GET", room)).body.agent, "codex", "a thread's agent leaves the main timeline's alone");
+    assert.equal((await f.call("GET", `${room}?threadId=${encodeURIComponent("$other")}`)).body.agent, "codex", "a thread without its own takes the room's");
     assert.equal((await f.call("PUT", room, { agent: "gpt" })).status, 400);
     // After new, the room no longer relays the old session, but its resume still bootstraps from the room's scope.
     const conversations = (f.internals as unknown as { conversations: { relays(id: string): boolean } }).conversations;

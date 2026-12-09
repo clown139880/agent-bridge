@@ -338,10 +338,10 @@ export class MatrixConnector {
     if (cmd.name === "help") {
       this.say(place, [
         "直接发消息就是继续当前会话；turn 运行时发的消息会补充进这个 turn。运行中你的消息下有 ⏹，点一下就停止。",
-        "`!new [pi|codex|claude|grok] [模型]` 下一条消息开新会话（默认沿用上次的 agent 和默认模型）",
+        "`!new [pi|codex|claude|grok] [模型]` 下一条消息开新会话（默认沿用上次的 agent 和默认模型）；换行后写内容就直接开",
         "`!stop` 停止当前 turn　`!status` 查看绑定　`!bind <scope> [机器:/路径]` 把房间绑定到记忆作用域",
         "`!model` 查看可用模型　`!model <provider/模型>` 从下一个 turn 起换模型（`!model default` 换回默认）",
-        "主时间线里 @我 会开一个并行会话，在线程里回复；线程里的消息只发给该线程的会话。",
+        "主时间线里 @我 会开一个并行会话，在线程里回复；线程里的消息只发给该线程的会话。`@我 !new claude opus` 换行写内容，就用指定的 agent 和模型开；线程里的 `!new`、`!model` 只管这个线程。",
         "先发图片/文件再发文字，附件会随这条文字一起提交。审批和提问：回复对应消息或添加提示中的反应。",
       ].join("\n"));
     } else if (cmd.name === "new") {
@@ -352,8 +352,11 @@ export class MatrixConnector {
       const conversation = await this.control.call("PUT", room, { threadId: place.threadId, sessionId: null, ...(agent ? { agent } : {}) });
       for (const [sessionId, bound] of this.places) if (key(bound) === key(place)) this.places.delete(sessionId);
       this.forgetModel(place);
-      if (model) await this.chooseModel(place, model, String(conversation.agent));
-      else this.say(place, `好的，下一条消息用 ${conversation.agent} 开新会话。`);
+      // Lines after the command are the new session's first message, sent at once.
+      const opening = { agent: String(conversation.agent), now: Boolean(cmd.rest) };
+      const chosen = model ? await this.chooseModel(place, model, opening) : (this.say(place, `好的，${opening.now ? "" : "下一条消息"}用 ${opening.agent} 开新会话。`), true);
+      if (cmd.rest && !chosen) this.say(place, "模型还没定下来，后面的内容没有发出；选好模型后再发一次。");
+      else if (cmd.rest) await this.submit(place, cmd.rest, event);
     } else if (cmd.name === "stop") {
       const conversation = await this.conversation(place);
       const stopped = conversation.sessionId ? await this.stopActive(String(conversation.sessionId), `stop:${event.event_id}`) : false;
@@ -390,7 +393,8 @@ export class MatrixConnector {
    * names the catalog's default) for the next turn that starts. Otherwise the words given find it: one match is taken, several are
    * listed to pick from. An offline worker's catalog is unknown, so the id is taken as given.
    */
-  private async chooseModel(place: Place, wanted?: string, newAgent?: string): Promise<void> {
+  /** Whether a model was chosen. `opening` is a `!new` naming it: the reply says the new session starts with it. */
+  private async chooseModel(place: Place, wanted?: string, opening?: { agent: string; now: boolean }): Promise<boolean> {
     const conversation = await this.conversation(place);
     const sessionId = conversation.sessionId ? String(conversation.sessionId) : undefined;
     const session = sessionId ? await this.control.call("GET", `/sessions/${enc(sessionId)}`).catch(() => undefined) : undefined;
@@ -398,7 +402,7 @@ export class MatrixConnector {
     const catalog: CatalogModel[] | undefined = workerId
       ? await this.control.call("GET", `/workers/${enc(String(workerId))}/models`).then((value) => value.models, () => undefined) : undefined;
     const current = this.choice(place, sessionId);
-    if (!wanted) { this.offerModels(place, `模型：${modelText(current)}`, workerId, catalog, current); return; }
+    if (!wanted) { this.offerModels(place, `模型：${modelText(current)}`, workerId, catalog, current); return false; }
     const isDefault = wanted.toLowerCase() === "default";
     const exact = isDefault ? catalog?.find((item) => item.isDefault)
       : catalog?.find((item) => item.id === wanted) ?? only(catalog?.filter((item) => item.model === wanted || item.id.endsWith(`/${wanted}`)));
@@ -407,15 +411,16 @@ export class MatrixConnector {
     if (catalog && !found) {
       if (matches.length) this.offerModels(place, `\`${wanted}\` 匹配到 ${matches.length} 个模型，选一个：`, workerId, matches, current);
       else this.offerModels(place, `没有找到模型 \`${wanted}\`。`, workerId, catalog, current);
-      return;
+      return false;
     }
-    if (!catalog && wanted.toLowerCase() === "default") { this.say(place, "拿不到这个 worker 的模型列表，不知道默认模型是哪个；请直接写模型 id。"); return; }
+    if (!catalog && isDefault) { this.say(place, "拿不到这个 worker 的模型列表，不知道默认模型是哪个；请直接写模型 id。"); return false; }
     const model = found?.id ?? wanted;
     (this.state.models ??= {})[key(place)] = { model, sessionId, pending: true };
     this.scheduleSave();
     const unchecked = catalog ? "" : "（拿不到模型列表，未核对）";
-    this.say(place, newAgent ? `好的，下一条消息用 ${newAgent} 开新会话，模型 ${model}${unchecked}。`
+    this.say(place, opening ? `好的，${opening.now ? "" : "下一条消息"}用 ${opening.agent} 开新会话，模型 ${model}${unchecked}。`
       : `好的，${session?.activeTurnId ? "当前 turn 结束后，" : ""}下一条消息起用 ${model}${unchecked}。`);
+    return true;
   }
 
   /** List the worker's models under `lead`; the first ten carry number reactions, so one tap picks a model. */
