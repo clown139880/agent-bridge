@@ -99,7 +99,10 @@ export class PiAdapter implements AgentAdapter {
   private ready = false;
   /** Cached pi catalog (shared across sessions; one provider config per adapter). */
   private availableModels: PiModelInfo[] = [];
-  private modelsFetched = false;
+  /** When the catalogue was last read; pi's models.json can change while the bridge keeps running. */
+  private modelsFetchedAt: number | undefined;
+  /** How long a fetched catalogue is trusted before the next request re-reads it. */
+  private static readonly MODEL_CATALOG_TTL_MS = 5 * 60_000;
 
   constructor(
     private readonly options: {
@@ -637,6 +640,7 @@ export class PiAdapter implements AgentAdapter {
 
   async input(sessionId: string, text: string, model?: string, attachments?: AttachmentRef[]): Promise<void> {
     const session = this.require(sessionId);
+    await this.refreshFor(model);
     this.beginTurn(session, text, model, await this.materialize(attachments));
   }
 
@@ -663,7 +667,10 @@ export class PiAdapter implements AgentAdapter {
     if (delivery === "start_turn" && activeTurnId) throw domainError("turn_already_active", "session already has an active turn");
     // Switch the model before marking the turn active (start_turn); applyModel
     // refuses to change the model once a turn is active.
-    if (model) this.applyModel(session, model);
+    if (model) {
+      await this.refreshFor(model);
+      this.applyModel(session, model);
+    }
     if (!activeTurnId) this.startTurnEvents(session);
     const resolvedAction = activeTurnId ? "steer" : "start_turn";
     this.sendCommand(session, { type: activeTurnId ? "steer" : "prompt", ...piPrompt(text, images) });
@@ -718,10 +725,7 @@ export class PiAdapter implements AgentAdapter {
   }
 
   async models(): Promise<import('@agent-bridge/protocol').CodexModelInfo[]> {
-    if (!this.modelsFetched) {
-      this.availableModels = await this.queryAvailableModels();
-      this.modelsFetched = true;
-    }
+    await this.refreshModels();
     return this.availableModels.map((m) => ({
       id: `${m.provider}/${m.id}`,
       model: m.id,
@@ -735,9 +739,28 @@ export class PiAdapter implements AgentAdapter {
   }
 
   /**
+   * Re-read pi's catalogue when it is older than the TTL (models.json is edited by hand between runs).
+   * An empty answer keeps the previous catalogue so a broken pi cannot blank the model list.
+   */
+  private async refreshModels(force = false): Promise<void> {
+    const age = this.modelsFetchedAt === undefined ? Infinity : Date.now() - this.modelsFetchedAt;
+    if (!force && age < PiAdapter.MODEL_CATALOG_TTL_MS) return;
+    const next = await this.queryAvailableModels();
+    if (next.length) this.availableModels = next;
+    this.modelsFetchedAt = Date.now();
+  }
+
+  /** A model the agent has not been asked for before may have just been added to models.json: re-read before refusing it. */
+  private async refreshFor(model?: string): Promise<void> {
+    const wantId = bareModelId(model);
+    if (!wantId || this.availableModels.some((m) => m.id === wantId)) return;
+    await this.refreshModels(true);
+  }
+
+  /**
    * Query pi's available model catalog via a short-lived RPC subprocess. The
-   * catalog is provider-config-scoped, so it is cached once per adapter and
-   * shared across sessions (a throwaway process avoids needing a live session).
+   * catalog is provider-config-scoped, so it is cached per adapter and shared
+   * across sessions (a throwaway process avoids needing a live session).
    */
   private queryAvailableModels(): Promise<PiModelInfo[]> {
     return new Promise((resolve) => {
