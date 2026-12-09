@@ -304,3 +304,34 @@ test("!model picks a model from the worker's catalog; it goes with the next turn
   h.text("新会话"); await tick();
   assert.equal(h.calls.filter((call) => call.path === "/sessions").at(-1)!.body.model, "modeldeck/qwen3.8-27b");
 });
+
+test("a !model listing carries number reactions; tapping one or replying with its number picks that model", async () => {
+  const h = harness();
+  const messages = () => h.sent.filter((item) => item.type === "m.room.message");
+  const offered = (eventId: string) => h.sent.filter((item) => item.type === "m.reaction" && item.content["m.relates_to"].event_id === eventId);
+  const tap = (eventId: string, key: string) => h.connector.receive("!room:example.org", { event_id: `$tap${key}`, sender: "@me:example.org",
+    type: "m.reaction", content: { "m.relates_to": { rel_type: "m.annotation", event_id: eventId, key } } });
+  h.text("!model"); await tick();
+  const first = messages().at(-1)!;
+  assert.match(first.content.body, /1️⃣ `tokensapi\/deepseek-v4-flash`（默认）\n2️⃣ `modeldeck\/qwen3\.8-27b`\n3️⃣ /);
+  assert.deepEqual(offered(first.eventId).map((item) => item.content["m.relates_to"].key), ["1️⃣", "2️⃣", "3️⃣"]);
+
+  // A newer listing takes the older one's reactions back; the older one no longer picks.
+  h.text("!model"); await tick();
+  const second = messages().at(-1)!;
+  assert.deepEqual(h.sent.filter((item) => item.type === "redaction").map((item) => item.content.redacts).sort(), offered(first.eventId).map((item) => item.eventId).sort());
+  tap(first.eventId, "2️⃣"); await tick();
+  assert.equal(messages().at(-1), second);
+
+  tap(second.eventId, "3⃣"); await tick();
+  assert.match(messages().at(-1)!.content.body, /下一条消息起用 modeldeck\/qwen3\.8-27b-uncensored/);
+  assert.equal(h.sent.filter((item) => item.type === "redaction").length, 6, "a pick takes the listing's reactions back");
+
+  h.text("!model nothing"); await tick();
+  const missing = messages().at(-1)!;
+  assert.match(missing.content.body, /没有找到模型 `nothing`/);
+  h.text("2", { "m.relates_to": { "m.in_reply_to": { event_id: missing.eventId } } }); await tick();
+  assert.match(messages().at(-1)!.content.body, /下一条消息起用 modeldeck\/qwen3\.8-27b。/, "a number replied to the listing picks too");
+  h.text("第一条"); await tick();
+  assert.equal(h.calls.find((call) => call.path === "/sessions")!.body.model, "modeldeck/qwen3.8-27b");
+});

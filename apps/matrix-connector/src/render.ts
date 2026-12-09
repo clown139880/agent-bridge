@@ -2,7 +2,7 @@ import { marked } from "marked";
 import sanitize from "sanitize-html";
 import type { Content } from "./matrix.js";
 
-export const NUMBER_KEYS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"];
+export const NUMBER_KEYS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
 
 /** Markdown to a Matrix message, inside `threadId`'s thread when given. */
 export function message(text: string, threadId = "", msgtype: "m.text" | "m.notice" = "m.text", note?: string): Content {

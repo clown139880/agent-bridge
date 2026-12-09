@@ -34,12 +34,16 @@ interface State { since?: string; cursor?: string; accessToken?: string; deviceI
   /** sessionId → the stop button of its running turn. */
   stops?: Record<string, StopOffer>;
   /** place key → the model chosen with !model for its session. */
-  models?: Record<string, ModelChoice> }
+  models?: Record<string, ModelChoice>;
+  /** The open model listing of each place; a newer listing replaces it. */
+  menus?: ModelMenu[] }
 /**
  * A model chosen in a conversation. It goes with the next turn that starts (or the next session created) and the agent keeps
  * it from then on; `sessionId` is the session it belongs to, unset until the conversation has one.
  */
 interface ModelChoice { model: string; sessionId?: string; pending: boolean }
+/** A `!model` listing whose first models carry number reactions: tapping one (or replying with its number) picks it. */
+interface ModelMenu { eventId: string; roomId: string; threadId: string; models: string[]; offered: string[] }
 interface CatalogModel { id: string; model?: string; displayName?: string; isDefault?: boolean }
 interface Place { roomId: string; threadId: string }
 interface Attachment { id: string; filename: string; mimeType: string; size: number }
@@ -147,6 +151,8 @@ export class MatrixConnector {
       if (relation?.rel_type !== "m.annotation") return;
       const prompt = this.prompt(relation.event_id);
       if (prompt) { this.enqueue(prompt, () => this.answer(prompt, String(relation.key ?? ""), event)); return; }
+      const menu = this.menu(relation.event_id);
+      if (menu) { this.enqueue(menu, () => this.pickModel(menu, String(relation.key ?? ""))); return; }
       if (String(relation.key ?? "").replace(/️/g, "") === STOP_KEY.replace(/️/g, "")) this.stopTapped(String(relation.event_id ?? ""), event);
       return;
     }
@@ -158,6 +164,8 @@ export class MatrixConnector {
     const prompt = this.prompt(relation?.["m.in_reply_to"]?.event_id);
     let text = plainBody(content);
     if (prompt) { this.enqueue(prompt, () => this.answer(prompt, text, event)); return; }
+    const menu = this.menu(relation?.["m.in_reply_to"]?.event_id);
+    if (menu && choiceIndex(text) >= 0) { this.enqueue(menu, () => this.pickModel(menu, text)); return; }
     if (!place.threadId && mentions(content, this.config.userId)) {
       // @ in the main timeline opens a parallel session, answered in a thread rooted at this message.
       const drafts = this.drafts.get(key(place));
@@ -389,12 +397,10 @@ export class MatrixConnector {
     const catalog: CatalogModel[] | undefined = workerId
       ? await this.control.call("GET", `/workers/${enc(String(workerId))}/models`).then((value) => value.models, () => undefined) : undefined;
     const current = this.choice(place, sessionId);
-    const listing = catalog?.length ? `\n\n可用模型（${workerId}）：\n${catalog.map((item) => `- \`${item.id}\`${item.isDefault ? "（默认）" : ""}`
-      + (current?.model === item.id ? " ←" : "")).join("\n")}` : "";
-    if (!wanted) { this.say(place, `模型：${modelText(current)}${listing}`); return; }
+    if (!wanted) { this.offerModels(place, `模型：${modelText(current)}`, workerId, catalog, current); return; }
     const found = wanted.toLowerCase() === "default" ? catalog?.find((item) => item.isDefault)
       : catalog?.find((item) => item.id === wanted) ?? only(catalog?.filter((item) => item.model === wanted || item.id.endsWith(`/${wanted}`)));
-    if (catalog && !found) { this.say(place, `没有找到模型 \`${wanted}\`。${listing}`); return; }
+    if (catalog && !found) { this.offerModels(place, `没有找到模型 \`${wanted}\`。`, workerId, catalog, current); return; }
     if (!catalog && wanted.toLowerCase() === "default") { this.say(place, "拿不到这个 worker 的模型列表，不知道默认模型是哪个；请直接写模型 id。"); return; }
     const model = found?.id ?? wanted;
     (this.state.models ??= {})[key(place)] = { model, sessionId, pending: true };
@@ -402,6 +408,37 @@ export class MatrixConnector {
     const unchecked = catalog ? "" : "（拿不到模型列表，未核对）";
     this.say(place, newAgent ? `好的，下一条消息用 ${newAgent} 开新会话，模型 ${model}${unchecked}。`
       : `好的，${session?.activeTurnId ? "当前 turn 结束后，" : ""}下一条消息起用 ${model}${unchecked}。`);
+  }
+
+  /** List the worker's models under `lead`; the first ten carry number reactions, so one tap picks a model. */
+  private offerModels(place: Place, lead: string, workerId: unknown, catalog: CatalogModel[] | undefined, current?: ModelChoice): void {
+    if (!catalog?.length) { this.say(place, lead); return; }
+    const lines = catalog.map((item, i) => `${NUMBER_KEYS[i] ?? "-"} \`${item.id}\`${item.isDefault ? "（默认）" : ""}${current?.model === item.id ? " ←" : ""}`);
+    const menu: ModelMenu = { eventId: "", roomId: place.roomId, threadId: place.threadId,
+      models: catalog.slice(0, NUMBER_KEYS.length).map((item) => item.id), offered: [] };
+    for (const old of this.state.menus ?? []) if (key(old) === key(place)) this.withdraw(old);
+    this.state.menus = [...(this.state.menus ?? []).filter((old) => key(old) !== key(place)), menu].slice(-50);
+    this.say(place, `${lead}\n\n可用模型（${workerId}）：\n${lines.join("\n")}\n\n点数字反应或回复数字即可选择。`, undefined, (eventId) => {
+      menu.eventId = eventId;
+      for (const choice of NUMBER_KEYS.slice(0, menu.models.length)) this.send(place.roomId, "m.reaction",
+        { "m.relates_to": { rel_type: "m.annotation", event_id: eventId, key: choice } }, `menu:${eventId}:${choice}`,
+        (reaction) => { menu.offered.push(reaction); this.scheduleSave(); });
+      this.scheduleSave();
+    });
+  }
+
+  private menu(eventId: unknown): ModelMenu | undefined {
+    return typeof eventId === "string" ? this.state.menus?.find((menu) => menu.eventId === eventId) : undefined;
+  }
+
+  /** A tapped or replied number picks that model like `!model <id>`; the listing's reactions then go away. */
+  private async pickModel(menu: ModelMenu, reply: string): Promise<void> {
+    const model = menu.models[choiceIndex(reply)];
+    if (!model) { this.say(menu, `请选 1-${menu.models.length} 里的数字。`); return; }
+    this.withdraw(menu);
+    this.state.menus = (this.state.menus ?? []).filter((open) => open !== menu);
+    this.scheduleSave();
+    await this.chooseModel(menu, model);
   }
 
   /** The model chosen for the conversation's session; a choice made for a session it no longer continues is dropped. */
@@ -612,8 +649,8 @@ export class MatrixConnector {
     });
   }
 
-  /** Take back the offered reactions of a resolved prompt. */
-  private withdraw(prompt: Prompt): void {
+  /** Take back the offered reactions of a resolved prompt or a used model listing. */
+  private withdraw(prompt: { roomId: string; offered?: string[] }): void {
     for (const reaction of prompt.offered ?? []) void this.matrix.redact(prompt.roomId, reaction, `withdraw-${hash(reaction)}`).catch(() => undefined);
     prompt.offered = [];
   }
@@ -632,9 +669,9 @@ export class MatrixConnector {
 
   private async answer(prompt: Prompt, reply: string, event: MatrixEvent): Promise<void> {
     // Keycap emoji arrive with or without the U+FE0F variation selector.
-    const value = reply.trim().replace(/\uFE0F/g, "").replace(/^(\d)\u20E3$/, (_, digit: string) => NUMBER_KEYS[Number(digit) - 1] ?? digit);
+    const value = choiceText(reply);
     if (prompt.resolved) { this.say(prompt, prompt.resolved === "expired" ? "这条请求已经失效了。" : "这条请求已经处理过了。"); return; }
-    const number = NUMBER_KEYS.indexOf(value) >= 0 ? NUMBER_KEYS.indexOf(value) : /^\d+$/.test(value) ? Number(value) - 1 : -1;
+    const number = choiceIndex(value);
     const answerKey = `matrix:answer:${hash(event.event_id)}`;
     try {
       if (prompt.kind === "approval") {
@@ -724,6 +761,17 @@ export class MatrixConnector {
 
 const enc = encodeURIComponent;
 const key = (place: Place) => `${place.roomId}|${place.threadId}`;
+
+/** Keycap emoji arrive with or without the U+FE0F variation selector; one form for both. */
+function choiceText(reply: string): string {
+  return reply.trim().replace(/\uFE0F/g, "").replace(/^(\d)\u20E3$/, (_, digit: string) => NUMBER_KEYS[Number(digit) - 1] ?? digit);
+}
+
+/** The 0-based choice a number emoji or a plain number names; -1 for anything else. */
+function choiceIndex(reply: string): number {
+  const value = choiceText(reply);
+  return NUMBER_KEYS.indexOf(value) >= 0 ? NUMBER_KEYS.indexOf(value) : /^\d+$/.test(value) ? Number(value) - 1 : -1;
+}
 
 function describe(error: unknown): string {
   if (error instanceof ControlError || error instanceof MatrixError) return error.message || (error as { code?: string }).code || "error";
