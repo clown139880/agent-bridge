@@ -293,4 +293,14 @@ test("!model picks a model from the worker's catalog; it goes with the next turn
   h.text("!new"); await tick();
   h.text("!status"); await tick();
   assert.match(said(), /模型：agent 默认/, "a new session starts on the default again");
+
+  // `!new [agent] [model]` picks the new session's model in the same command.
+  h.text("!new pi qwen3.8-27b-uncensored"); await tick();
+  assert.match(said(), /下一条消息用 pi 开新会话，模型 modeldeck\/qwen3\.8-27b-uncensored。/);
+  assert.equal(h.calls.filter((call) => call.method === "PUT").at(-1)!.body.agent, "pi");
+  h.text("!new qwen3.8-27b"); await tick();
+  assert.match(said(), /开新会话，模型 modeldeck\/qwen3\.8-27b。/, "a first word naming no agent is the model");
+  assert.equal(h.calls.filter((call) => call.method === "PUT").at(-1)!.body.agent, undefined);
+  h.text("新会话"); await tick();
+  assert.equal(h.calls.filter((call) => call.path === "/sessions").at(-1)!.body.model, "modeldeck/qwen3.8-27b");
 });

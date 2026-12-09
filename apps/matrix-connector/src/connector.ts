@@ -7,6 +7,8 @@ import { NUMBER_KEYS, approvalParts, codeBlock, command, footer, mentions, messa
   type Command } from "./render.js";
 
 const CONNECTOR = "matrix";
+/** Agents `!new` can name, as the Control Plane's chat rooms run them. */
+const AGENTS = new Set(["pi", "codex", "claude", "grok"]);
 const MAX_ATTACHMENTS = 8, MAX_BYTES = 15_000_000;
 const STOP_KEY = "⏹️";
 /** Notices the room got since its conversation's last message go with the next one, within this window. */
@@ -328,18 +330,22 @@ export class MatrixConnector {
     if (cmd.name === "help") {
       this.say(place, [
         "直接发消息就是继续当前会话；turn 运行时发的消息会补充进这个 turn。运行中你的消息下有 ⏹，点一下就停止。",
-        "`!new [pi|codex|claude|grok]` 下一条消息开新会话（默认沿用上次的 agent）",
+        "`!new [pi|codex|claude|grok] [模型]` 下一条消息开新会话（默认沿用上次的 agent 和默认模型）",
         "`!stop` 停止当前 turn　`!status` 查看绑定　`!bind <scope> [机器:/路径]` 把房间绑定到记忆作用域",
         "`!model` 查看可用模型　`!model <provider/模型>` 从下一个 turn 起换模型（`!model default` 换回默认）",
         "主时间线里 @我 会开一个并行会话，在线程里回复；线程里的消息只发给该线程的会话。",
         "先发图片/文件再发文字，附件会随这条文字一起提交。审批和提问：回复对应消息或添加提示中的反应。",
       ].join("\n"));
     } else if (cmd.name === "new") {
-      const agent = cmd.args[0];
+      // `!new [agent] [model]`: a first word that names no agent is the model.
+      const [first, second] = cmd.args;
+      const agent = first && AGENTS.has(first.toLowerCase()) ? first.toLowerCase() : undefined;
+      const model = agent ? second : first;
       const conversation = await this.control.call("PUT", room, { threadId: place.threadId, sessionId: null, ...(agent ? { agent } : {}) });
       for (const [sessionId, bound] of this.places) if (key(bound) === key(place)) this.places.delete(sessionId);
       this.forgetModel(place);
-      this.say(place, `好的，下一条消息用 ${conversation.agent} 开新会话。`);
+      if (model) await this.chooseModel(place, model, String(conversation.agent));
+      else this.say(place, `好的，下一条消息用 ${conversation.agent} 开新会话。`);
     } else if (cmd.name === "stop") {
       const conversation = await this.conversation(place);
       const stopped = conversation.sessionId ? await this.stopActive(String(conversation.sessionId), `stop:${event.event_id}`) : false;
@@ -375,7 +381,7 @@ export class MatrixConnector {
    * `!model` lists the worker's models; `!model <id>` picks one (a bare id matching one catalog entry is enough, `default`
    * names the catalog's default) for the next turn that starts. An offline worker's catalog is unknown, so the id is taken as given.
    */
-  private async chooseModel(place: Place, wanted?: string): Promise<void> {
+  private async chooseModel(place: Place, wanted?: string, newAgent?: string): Promise<void> {
     const conversation = await this.conversation(place);
     const sessionId = conversation.sessionId ? String(conversation.sessionId) : undefined;
     const session = sessionId ? await this.control.call("GET", `/sessions/${enc(sessionId)}`).catch(() => undefined) : undefined;
@@ -393,7 +399,9 @@ export class MatrixConnector {
     const model = found?.id ?? wanted;
     (this.state.models ??= {})[key(place)] = { model, sessionId, pending: true };
     this.scheduleSave();
-    this.say(place, `好的，${session?.activeTurnId ? "当前 turn 结束后，" : ""}下一条消息起用 ${model}${catalog ? "" : "（拿不到模型列表，未核对）"}。`);
+    const unchecked = catalog ? "" : "（拿不到模型列表，未核对）";
+    this.say(place, newAgent ? `好的，下一条消息用 ${newAgent} 开新会话，模型 ${model}${unchecked}。`
+      : `好的，${session?.activeTurnId ? "当前 turn 结束后，" : ""}下一条消息起用 ${model}${unchecked}。`);
   }
 
   /** The model chosen for the conversation's session; a choice made for a session it no longer continues is dropped. */
