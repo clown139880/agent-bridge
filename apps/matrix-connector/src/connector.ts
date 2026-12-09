@@ -346,9 +346,9 @@ export class MatrixConnector {
       ].join("\n"));
     } else if (cmd.name === "new") {
       // `!new [agent] [model]`: a first word that names no agent is the model.
-      const [first, second] = cmd.args;
+      const [first, ...rest] = cmd.args;
       const agent = first && AGENTS.has(first.toLowerCase()) ? first.toLowerCase() : undefined;
-      const model = agent ? second : first;
+      const model = (agent ? rest : cmd.args).join(" ");
       const conversation = await this.control.call("PUT", room, { threadId: place.threadId, sessionId: null, ...(agent ? { agent } : {}) });
       for (const [sessionId, bound] of this.places) if (key(bound) === key(place)) this.places.delete(sessionId);
       this.forgetModel(place);
@@ -370,7 +370,7 @@ export class MatrixConnector {
         ...(conversation.problem ? [problemText(conversation)] : []),
       ].join("\n"));
     } else if (cmd.name === "model") {
-      await this.chooseModel(place, cmd.args[0]);
+      await this.chooseModel(place, cmd.args.join(" ") || undefined);
     } else if (cmd.name === "bind") {
       const [scopeId, location] = cmd.args;
       if (!scopeId) { this.say(place, "用法：`!bind <scope> [机器:/路径]`"); return; }
@@ -387,7 +387,8 @@ export class MatrixConnector {
 
   /**
    * `!model` lists the worker's models; `!model <id>` picks one (a bare id matching one catalog entry is enough, `default`
-   * names the catalog's default) for the next turn that starts. An offline worker's catalog is unknown, so the id is taken as given.
+   * names the catalog's default) for the next turn that starts. Otherwise the words given find it: one match is taken, several are
+   * listed to pick from. An offline worker's catalog is unknown, so the id is taken as given.
    */
   private async chooseModel(place: Place, wanted?: string, newAgent?: string): Promise<void> {
     const conversation = await this.conversation(place);
@@ -398,9 +399,16 @@ export class MatrixConnector {
       ? await this.control.call("GET", `/workers/${enc(String(workerId))}/models`).then((value) => value.models, () => undefined) : undefined;
     const current = this.choice(place, sessionId);
     if (!wanted) { this.offerModels(place, `模型：${modelText(current)}`, workerId, catalog, current); return; }
-    const found = wanted.toLowerCase() === "default" ? catalog?.find((item) => item.isDefault)
+    const isDefault = wanted.toLowerCase() === "default";
+    const exact = isDefault ? catalog?.find((item) => item.isDefault)
       : catalog?.find((item) => item.id === wanted) ?? only(catalog?.filter((item) => item.model === wanted || item.id.endsWith(`/${wanted}`)));
-    if (catalog && !found) { this.offerModels(place, `没有找到模型 \`${wanted}\`。`, workerId, catalog, current); return; }
+    const matches = exact || isDefault || !catalog ? [] : search(catalog, wanted);
+    const found = exact ?? only(matches);
+    if (catalog && !found) {
+      if (matches.length) this.offerModels(place, `\`${wanted}\` 匹配到 ${matches.length} 个模型，选一个：`, workerId, matches, current);
+      else this.offerModels(place, `没有找到模型 \`${wanted}\`。`, workerId, catalog, current);
+      return;
+    }
     if (!catalog && wanted.toLowerCase() === "default") { this.say(place, "拿不到这个 worker 的模型列表，不知道默认模型是哪个；请直接写模型 id。"); return; }
     const model = found?.id ?? wanted;
     (this.state.models ??= {})[key(place)] = { model, sessionId, pending: true };
@@ -795,6 +803,15 @@ function modelText(choice?: ModelChoice): string {
 }
 
 function only<T>(items?: T[]): T | undefined { return items?.length === 1 ? items[0] : undefined; }
+
+/** Models whose id or name holds every word of `wanted`, case aside: `qwen 27b`, `deepseek-flash`, `opus-4.5`. */
+function search(catalog: CatalogModel[], wanted: string): CatalogModel[] {
+  const words = wanted.toLowerCase().split(/[\s\-_/.]+/).filter(Boolean);
+  return words.length ? catalog.filter((item) => {
+    const text = `${item.id} ${item.displayName ?? ""}`.toLowerCase();
+    return words.every((word) => text.includes(word));
+  }) : [];
+}
 
 function problemText(conversation: Json): string {
   if (conversation.problem === "room_unbound" && conversation.setup)

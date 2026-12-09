@@ -273,7 +273,14 @@ test("!model picks a model from the worker's catalog; it goes with the next turn
   h.text("!model qwen3.8-27b-uncensored"); await tick();
   assert.match(said(), /下一条消息起用 modeldeck\/qwen3\.8-27b-uncensored/, "a bare id matching one entry resolves to it");
   h.text("!model qwen3.8"); await tick();
+  assert.match(said(), /`qwen3\.8` 匹配到 2 个模型，选一个：/, "several matches are listed to pick from");
+  assert.doesNotMatch(said(), /deepseek/);
+  h.text("!model nothing"); await tick();
   assert.match(said(), /没有找到模型/);
+  h.text("!model FLASH"); await tick();
+  assert.match(said(), /下一条消息起用 tokensapi\/deepseek-v4-flash/, "one match by its words is taken");
+  h.text("!model qwen uncensored"); await tick();
+  assert.match(said(), /下一条消息起用 modeldeck\/qwen3\.8-27b-uncensored/);
 
   h.text("第一条"); await tick();
   assert.equal(h.calls.find((call) => call.path === "/sessions")!.body.model, "modeldeck/qwen3.8-27b-uncensored", "a new session starts on it");
