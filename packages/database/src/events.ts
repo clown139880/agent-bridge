@@ -50,6 +50,8 @@ export interface EventRow {
 }
 
 export const EVENT_COLUMNS = "id,session_id,event_id,worker_run_id,type,turn_id,item_id,created_at,body";
+/** How the Control Plane's continuation of a turn a Bridge restart cut off begins. It is not a prompt anyone sent. */
+export const RESUME_PROMPT_PREFIX = "[Agent Bridge 自动续跑]";
 
 /** The public session event envelope, assembled from row columns plus the stored body. */
 export function eventWire(row: EventRow): Record<string, unknown> {

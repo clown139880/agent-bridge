@@ -5,7 +5,7 @@ import {
   type AgentType, type ActionKind, type ActionResultMessage, type ApprovalChoice, type SessionActivityStatus,
   type SessionState, type StructuredSessionEventMessage, type TurnStatus, type UserInputQuestion,
 } from "@agent-bridge/protocol";
-import { decodeEventBody, encodeEventBody, EVENT_COLUMNS, eventWire, indexEvent, redactSecrets, type EventRow } from "./events.js";
+import { decodeEventBody, encodeEventBody, EVENT_COLUMNS, eventWire, indexEvent, redactSecrets, RESUME_PROMPT_PREFIX, type EventRow } from "./events.js";
 import { normalizeProjectIdentity } from "./memory.js";
 import { markChanged, signalStream, type StreamKind } from "./stream.js";
 import { eventById, recordAppendedEvent, recordRevisedEvent, viewChanges, viewEntryItems, viewPage, ViewError } from "./view.js";
@@ -179,6 +179,8 @@ const UNIT = "\u001f";
  * session already there (a room's current session, a task that wakes one) record it too, but did not start it.
  */
 const STARTED_BY_RUN = "abs(s.created_at-COALESCE(a.started_at,a.trigger_at))<120000";
+/** An automation's session: started by its run and never prompted again. A later prompt is the human taking it over. */
+const AUTOMATION_SESSION = `${STARTED_BY_RUN} AND (s.last_prompt_at IS NULL OR s.last_prompt_at<s.created_at+120000)`;
 /** Delivered change states kept for the other streams (see changedState). */
 const CHANGE_STATES = 2_000;
 
@@ -622,7 +624,9 @@ export class AgentControlStore {
         this.db.prepare("UPDATE sessions SET message_count=message_count+1 WHERE id=?").run(message.sessionId);
         markChanged(this.db, "session", message.sessionId);
       }
-      if (message.eventType === "message.completed" && payload.role === "user" && this.db.prepare(`UPDATE sessions SET last_prompt_at=?
+      // A restart's continuation is no one's prompt: it neither reorders the list nor takes over an automation's session.
+      if (message.eventType === "message.completed" && payload.role === "user" && !String(payload.text ?? "").startsWith(RESUME_PROMPT_PREFIX)
+        && this.db.prepare(`UPDATE sessions SET last_prompt_at=?
         WHERE id=? AND (last_prompt_at IS NULL OR last_prompt_at<?)`)
         .run(message.timestamp, message.sessionId, message.timestamp).changes) markChanged(this.db, "session", message.sessionId);
       // Tool progress is activity too: without this the updatedAfter background sync
@@ -854,7 +858,7 @@ export class AgentControlStore {
     if (input.q) { where.push("(LOWER(COALESCE(title,'')) LIKE ? OR LOWER(COALESCE(auto_title,'')) LIKE ? OR LOWER(COALESCE(manual_title,'')) LIKE ? OR LOWER(COALESCE(prompt_summary,'')) LIKE ? OR LOWER(project_name) LIKE ?)"); const q=`%${input.q.toLowerCase()}%`; params.push(q,q,q,q,q); }
     if (input.taskId) { where.push("EXISTS(SELECT 1 FROM worker_runs r WHERE r.session_id=sessions.id AND r.task_id=?)"); params.push(input.taskId); }
     if (input.conversationId) { where.push("EXISTS(SELECT 1 FROM worker_runs r WHERE r.session_id=sessions.id AND r.conversation_id=?)"); params.push(input.conversationId); }
-    if (input.automations === false && this.automationRuns()) where.push(`NOT EXISTS(SELECT 1 FROM automation_runs a JOIN sessions s ON s.id=a.session_id WHERE a.session_id=sessions.id AND ${STARTED_BY_RUN})`);
+    if (input.automations === false && this.automationRuns()) where.push(`NOT EXISTS(SELECT 1 FROM automation_runs a JOIN sessions s ON s.id=a.session_id WHERE a.session_id=sessions.id AND ${AUTOMATION_SESSION})`);
     if (input.cursor) { const [value,id] = decodeCursor(input.cursor, scope); where.push(`(${column}${comparator}? OR (${column}=? AND id${comparator}?))`); params.push(value,value,id); }
     const sql=`SELECT * FROM sessions ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
       ORDER BY ${column} ${direction},id ${direction} LIMIT ?`;
@@ -1132,7 +1136,7 @@ export class AgentControlStore {
   /** The automation whose run started this session, if one did. */
   automationOf(sessionId: string): string | undefined {
     if (!this.automationRuns()) return undefined;
-    return (this.db.prepare(`SELECT a.automation_id FROM automation_runs a JOIN sessions s ON s.id=a.session_id WHERE a.session_id=? AND ${STARTED_BY_RUN} LIMIT 1`)
+    return (this.db.prepare(`SELECT a.automation_id FROM automation_runs a JOIN sessions s ON s.id=a.session_id WHERE a.session_id=? AND ${AUTOMATION_SESSION} LIMIT 1`)
       .get(sessionId) as { automation_id: string } | undefined)?.automation_id;
   }
 
@@ -1179,7 +1183,7 @@ export class AgentControlStore {
       .map((item) => [item.session_id, item]) : []);
     const roomName = relays.size ? this.roomNames?.() : undefined;
     const automations = new Map(this.automationRuns() ? (this.sql(`SELECT a.session_id,MIN(a.automation_id) AS automation_id FROM automation_runs a
-      JOIN sessions s ON s.id=a.session_id WHERE a.session_id IN (SELECT value FROM json_each(?)) AND ${STARTED_BY_RUN} GROUP BY a.session_id`).all(ids) as Array<{ session_id: string; automation_id: string }>)
+      JOIN sessions s ON s.id=a.session_id WHERE a.session_id IN (SELECT value FROM json_each(?)) AND ${AUTOMATION_SESSION} GROUP BY a.session_id`).all(ids) as Array<{ session_id: string; automation_id: string }>)
       .map((item) => [item.session_id, item.automation_id]) : []);
     return rows.map((row) => {
       const id = String(row.id);

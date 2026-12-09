@@ -150,5 +150,12 @@ test("only the session a run started counts as the automation's; one it handed t
     assert.equal(f.control.session("own")?.automation, "daily");
     assert.equal(f.control.automationOf("room"), undefined);
     assert.equal(f.control.automationOf("own"), "daily");
+    // The run's own prompt keeps it the automation's; a later one is the human taking it over.
+    f.store.db.prepare("UPDATE sessions SET last_prompt_at=? WHERE id='own'").run(own + 1_000);
+    assert.equal(f.control.automationOf("own"), "daily");
+    f.store.db.prepare("UPDATE sessions SET last_prompt_at=? WHERE id='own'").run(own + 86_400_000);
+    assert.equal(f.control.automationOf("own"), undefined);
+    assert.equal(f.control.session("own")?.automation, undefined);
+    assert.deepEqual(f.control.listSessions({ sort: "updatedAt", order: "desc", limit: 10, automations: false }).data.map((row) => row.sessionId).sort(), ["own", "room"]);
   } finally { f.close(); }
 });

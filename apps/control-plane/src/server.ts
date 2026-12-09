@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 import type { Duplex } from "node:stream";
 import pino from "pino";
 import { WebSocket, WebSocketServer } from "ws";
-import { AgentControlStore, ConversationMemoryStore, decodeEventBody, setRedactedSecrets, Store, type PendingRow } from "@agent-bridge/database";
+import { AgentControlStore, ConversationMemoryStore, decodeEventBody, RESUME_PROMPT_PREFIX, setRedactedSecrets, Store, type PendingRow } from "@agent-bridge/database";
 import {
   parseMessage,
   statusForEvent,
@@ -67,7 +67,7 @@ const BACKFILL_MARGIN_MS = 30_000;
 const RESUME_DELAY_MS = 20_000;
 /** Only turns active this recently are continued: an older "active" turn was more likely stuck than working. */
 const RESUME_RECENT_MS = 30 * 60_000;
-const RESUME_INPUT = "[Agent Bridge 自动续跑] 你上一轮被 Bridge 重启（更新或崩溃）打断了，接着把它做完。"
+const RESUME_INPUT = RESUME_PROMPT_PREFIX + " 你上一轮被 Bridge 重启（更新或崩溃）打断了，接着把它做完。"
   + "重做任何对外操作（提交、推送、发消息、调用会改东西的接口、部署）之前，先查清它是不是已经做过：看 git 状态和历史、工作目录、远端和相关服务的现状。"
   + "做完照常汇报；如果上一轮其实已经完成，简短说明即可。";
 

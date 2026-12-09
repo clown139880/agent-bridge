@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
-import { AgentControlStore, ConversationMemoryStore, Store } from "../packages/database/src/index.js";
+import { AgentControlStore, ConversationMemoryStore, RESUME_PROMPT_PREFIX, Store } from "../packages/database/src/index.js";
 
 test("sessions can be resolved by machine and native Codex thread", () => {
   const path = join(tmpdir(), `agent-bridge-${randomUUID()}.sqlite`);
@@ -320,6 +320,8 @@ test("sessions sort by their latest user prompt, which agent output never moves"
   append("a", "a-cmd", 40, { command: "ls", status: "completed" }, "command.completed");
   // A replayed older prompt never moves the time back.
   append("b", "b-old", 5, { role: "user", text: "older" });
+  // A restart's continuation is not a prompt.
+  append("a", "a-resume", 50, { role: "user", text: `${RESUME_PROMPT_PREFIX} 接着做完。` });
   const order = (sort: "updatedAt" | "lastPromptAt", cursor?: string) => control.listSessions({ sort, order: "desc", limit: 2, cursor });
   assert.deepEqual(order("updatedAt").data.map(s => s.sessionId), ["a", "b"]);
   const first = order("lastPromptAt");
