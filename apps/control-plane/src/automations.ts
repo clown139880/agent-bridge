@@ -572,9 +572,13 @@ export class Automations {
     this.deps.store.db.prepare("UPDATE automation_runs SET status=?,finished_at=?,output=?,error=?,session_id=COALESCE(?,session_id) WHERE id=?")
       .run(result.status, this.now(), result.output ? clip(result.output) : null, result.error ?? null, result.sessionId ?? null, runId);
     const definition = task.definition!;
+    // An agent's reply or a script's output says nothing of the task it came from: a header names it. A template's
+    // message is already written for the room, and a session task's reminder opens with its title.
+    const templated = !result.sessionId && Boolean(definition.template ?? definition.trigger.webhook?.template);
+    const header = definition.session || templated ? "" : `⏱ 定时任务 · ${definition.title}\n\n`;
     // A room task has already posted its text; a session task delivers only what it names.
     if (result.status === "ok" && result.text && !definition.room && (!definition.session || definition.deliver?.length)) this.targets(definition).forEach((target, index) =>
-      this.deps.store.createNotice({ id: `run:${runId}:${index}`, ...target, text: clip(result.text!.trim(), 19_000),
+      this.deps.store.createNotice({ id: `run:${runId}:${index}`, ...target, text: clip(header + result.text!.trim(), 19_000),
         level: definition.level ?? "notice", source: `automation:${task.id}`, ...(result.sessionId && target.connector !== "app" ? { sessionId: result.sessionId } : {}) }));
     if (result.status === "failed" && definition.session && result.text && definition.deliver?.length) this.targets(definition).forEach((target, index) =>
       this.deps.store.createNotice({ id: `run:${runId}:${index}`, ...target, text: result.text!, level: definition.level ?? "notice", source: `automation:${task.id}` }));

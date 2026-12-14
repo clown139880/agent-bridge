@@ -90,7 +90,7 @@ test("a due script runs once, its output is delivered, [SILENT] and failures are
     f.advance(80 * 60_000); f.automations.tick();
     await settle(() => f.automations.runs("daily")[0]?.status === "ok" && f.automations.runs("broken")[0]?.status === "failed" && f.automations.runs("quiet")[0]?.status === "silent");
     const texts = f.notices().map((row) => row.text);
-    assert.deepEqual(texts.filter((text) => text.startsWith("今日")), ["今日销售 daily\n".trim()]);
+    assert.deepEqual(texts.filter((text) => text.includes("今日")), ["⏱ 定时任务 · 日报\n\n今日销售 daily"], "a script's output is headed with its task");
     assert.ok(texts.some((text) => /定时任务失败：坏的\n脚本退出码 3：oops/.test(text)));
     assert.ok(!texts.some((text) => text.includes("SILENT")));
     f.automations.tick();
@@ -152,7 +152,7 @@ test("an agent task starts a session with the script's output and delivers its a
     const run = f.automations.runs("news")[0]!;
     assert.equal(run.id, runId); assert.equal(run.sessionId, "s1");
     const [notice] = f.notices();
-    assert.equal(notice?.text, "今日要闻：一条"); assert.equal(notice?.sessionId, "s1", "replying in its thread continues the run's session");
+    assert.equal(notice?.text, "⏱ 定时任务 · 速递\n\n今日要闻：一条", "an agent's reply is headed with its task"); assert.equal(notice?.sessionId, "s1", "replying in its thread continues the run's session");
   } finally { f.close(); }
 });
 

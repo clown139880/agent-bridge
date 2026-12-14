@@ -79,6 +79,7 @@ enabled: true
 - 部署默认值：`AUTOMATION_DEFAULT_AGENT=pi`，`AUTOMATION_DEFAULT_MODEL` 由部署填写（HAL 上为 deepseek-v4-flash）。代码里不写死某个模型。
 - 执行历史 `automation_runs`：`id, automation, trigger_at, started_at, finished_at, status (ok|silent|failed|skipped|missed), session_id?, output (≤64 KiB), error`。
 - 定时任务为一次运行开的会话（`automation_runs.session_id`）在控制中心的会话列表里默认隐藏（`GET /api/v1/sessions?automations=false`，会话带 `automation: <任务 id>`），在任务页“最近运行”里打开；列表菜单里可以切换成显示。DSH 侧边栏同样不列。你在这个会话里又发了消息（`lastPromptAt` 比创建晚 2 分钟以上，0.7.112），它就不再算定时任务的会话：重新出现在两边的列表里，也不再带 `automation`，回合结果照常推送。
+- 投递出去的结果开头带一行 `⏱ 定时任务 · <标题>`（0.7.115），说明这条消息来自哪个任务：agent 的回复和脚本的原样输出都加；用模板写好的消息、会话唤醒的提醒（本身以 `⏰ <标题>` 开头）和失败告警不加。
 
 ## 5. 执行语义
 
