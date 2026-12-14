@@ -549,6 +549,11 @@ export class MatrixConnector {
       const sessionId = notice.sessionId;
       if (sessionId && !place.threadId && !this.places.has(sessionId)) {
         const thread = { roomId: place.roomId, threadId: eventId };
+        // The notice already carries the turns that ended before it (an automation's result is its last reply);
+        // replaying them would post that reply again in the thread. Only a turn still running goes on there.
+        const buffered = this.orphans.get(sessionId) ?? [];
+        const ended = buffered.findLastIndex((item) => ["turn.completed", "turn.failed", "turn.interrupted"].includes(String(item.data?.type)));
+        if (ended >= 0) this.orphans.set(sessionId, buffered.slice(ended + 1));
         await this.control.call("PUT", `/conversations/${CONNECTOR}/${enc(place.roomId)}`, { threadId: eventId, sessionId });
         this.bindPlace(sessionId, thread);
       }

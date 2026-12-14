@@ -237,6 +237,27 @@ test("a notice is posted once and reported; one that speaks for a session opens 
   assert.equal(h.sent.at(-1)!.content["m.relates_to"].event_id, root, "the run's later answers stay in its thread");
 });
 
+test("an automation's notice is its result: the thread it opens does not repeat the run's finished reply", async () => {
+  const h = harness();
+  const event = (cursor: string, type: string, payload: any, turnId = "t1") =>
+    h.connector.project({ cursor, type: "session.event.appended", sessionId: "run2", data: { type, turnId, payload } });
+  // The run's session reports before any room knows it: its events wait unbound.
+  event("c1", "turn.started", {});
+  event("c2", "message.completed", { role: "assistant", text: "今日速递" });
+  event("c3", "turn.completed", {});
+  // A turn after the result (one still running when the notice goes out) does go on in the thread.
+  event("c4", "turn.started", {}, "t2");
+  event("c5", "message.completed", { role: "assistant", text: "后续" }, "t2");
+  await tick(); await tick();
+  h.connector.project({ cursor: "c6", type: "notice.upserted", sessionId: "run2", data: { id: "n9", connector: "matrix", roomId: "!room:example.org",
+    threadId: "", text: "今日速递", sessionId: "run2", createdAt: Date.now(), deliveredAt: null } });
+  await tick();
+  event("c7", "turn.completed", {}, "t2");
+  await tick(); await tick();
+  const bodies = h.sent.filter((item) => item.type === "m.room.message").map((item) => item.content.body.split("\n\n—")[0]);
+  assert.deepEqual(bodies, ["今日速递", "后续"]);
+});
+
 test("notices the room got since the last message go with the next one", async () => {
   const h = harness();
   h.notices.push({ id: "n1", connector: "matrix", roomId: "!room:example.org", threadId: "", text: "🧺 洗衣机快洗完了，要不要开烘干机？",
