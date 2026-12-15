@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { lstat, readFile, rename, writeFile } from "node:fs/promises";
 import type { ConnectorConfig } from "./config.js";
 import { ControlError, type ControlClient, type Json, type StreamItem } from "./control.js";
 import { MatrixError, type Content, type MatrixClient, type MatrixEvent, type SyncResponse } from "./matrix.js";
@@ -771,6 +771,12 @@ export class MatrixConnector {
   private async save(): Promise<void> {
     const temporary = `${this.config.stateFile}.tmp`;
     try {
+      // The rename would replace whatever stateFile names, so never let it swap out a device node such as /dev/null.
+      const existing = await lstat(this.config.stateFile).catch((error) => { if (error.code === "ENOENT") return undefined; throw error; });
+      if (existing && !existing.isFile()) {
+        log("error", "Connector state file is not a regular file; not saving", { stateFile: this.config.stateFile });
+        return;
+      }
       await writeFile(temporary, JSON.stringify(this.state), { mode: 0o600 });
       await rename(temporary, this.config.stateFile);
     } catch (error) { log("error", "Unable to save connector state", { error: describe(error) }); }

@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
 import { MatrixConnector } from "../apps/matrix-connector/src/connector.js";
 import { ControlError } from "../apps/matrix-connector/src/control.js";
 import { approvalParts, codeBlock, command, footer, message, withoutMention } from "../apps/matrix-connector/src/render.js";
 
+// save() writes `${stateFile}.tmp` and renames it over stateFile, so it must never point at a shared path such as /dev/null.
+const stateDir = mkdtempSync(join(tmpdir(), "matrix-connector-test-"));
+after(() => rmSync(stateDir, { recursive: true, force: true }));
 const config = { homeserver: "https://m.example", userId: "@bot:example.org", allowedUsers: ["@me:example.org"],
-  controlUrl: "http://cp", controlToken: "t", stateFile: "/dev/null" };
+  controlUrl: "http://cp", controlToken: "t", stateFile: join(stateDir, "state.json") };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function harness() {
