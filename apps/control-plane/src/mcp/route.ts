@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { Context } from "hono";
-import { createMcpHandler, fromJsonSchema, McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler, fromJsonSchema, isCallToolResult, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import pino from "pino";
 
 const log = pino({ name: "mcp" });
@@ -34,9 +34,22 @@ export function bearerMatches(header: string | undefined, expected: string | und
   return supplied.length === wanted.length && timingSafeEqual(supplied, wanted);
 }
 
-export function toolResult(value: unknown) {
+/**
+ * Shape a tool's result as an MCP CallToolResult. An upstream CallToolResult (from the `tool_call`
+ * proxy, or a builtin that already speaks MCP) keeps its content blocks: image results reach the
+ * model as images instead of a base64 text blob that costs hundreds of thousands of tokens.
+ * Any other value is serialized as JSON text.
+ */
+export function toolResult(value: unknown): CallToolResult {
+  if (isCallToolResult(value) && value.content.length > 0) {
+    return {
+      content: value.content,
+      ...(value.structuredContent !== undefined ? { structuredContent: value.structuredContent } : {}),
+      ...(value.isError === true ? { isError: true } : {}),
+    };
+  }
   const structured = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : { value };
-  return { content: [{ type: "text" as const, text: JSON.stringify(structured) }], structuredContent: structured };
+  return { content: [{ type: "text", text: JSON.stringify(structured) }], structuredContent: structured };
 }
 
 /**

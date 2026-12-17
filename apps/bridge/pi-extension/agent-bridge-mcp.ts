@@ -51,10 +51,20 @@ export default async function agentBridgeMcp(pi: any): Promise<void> {
         parameters: tool.inputSchema ?? { type: "object", properties: {} },
         async execute(_id: string, args: Json, signal?: AbortSignal) {
           const result = await rpc(url, token, "tools/call", { name: tool.name, arguments: args ?? {} }, signal);
-          const content = (Array.isArray(result.content) ? result.content : []).map((item: Json) =>
-            item.type === "text" ? { type: "text", text: String(item.text) } : { type: "text", text: JSON.stringify(item) });
+          // MCP image blocks stay images: pi resizes them for the provider, while the same base64 as
+          // text costs hundreds of thousands of tokens and blows the context window on one call.
+          const content: Json[] = (Array.isArray(result.content) ? result.content : []).flatMap((item: Json) => {
+            if (item?.type === "text") return [{ type: "text", text: String(item.text) }];
+            if (item?.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
+              return [{ type: "image", data: item.data, mimeType: item.mimeType }];
+            }
+            return [{ type: "text", text: JSON.stringify(item) }];
+          });
           if (!content.length && result.structuredContent) content.push({ type: "text", text: JSON.stringify(result.structuredContent) });
-          if (result.isError) throw new Error(content.map((item: Json) => item.text).join("\n") || `${name} failed`);
+          if (result.isError) {
+            const text = content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
+            throw new Error(text || `${name} failed`);
+          }
           return { content, details: {} };
         },
       });
