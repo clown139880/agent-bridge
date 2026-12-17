@@ -60,8 +60,25 @@ Desktop 的连接逻辑是 `CODEX_APP_SERVER_FORCE_CLI !== "1"` 时取 `process.
 
 还有一批 Telegram 桥（codex-tg-sync、dispatch-codex、telegram-codex-app-bridge、threadBridge、codex-questions-bridge 等）只管理 app-server 持有的会话，不涉及 Desktop 会话。OpenAI 官方的 Remote Control 走自家 relay，没有给第三方的接口，且同样受写锁约束。
 
+## 2026-12-17 复核
+
+- **`codex-ipc` 仍未恢复**：Windows Store `26.1120.6357.0`（12-02）和 `26.1209.*` 上管道依旧不存在（#62712 的 12-02、12-03 评论）。#62712 与 #62919 至今都没有维护者回复。
+- 期间的新构建：`26.1209.2770.0`、`26.1209.5187.0`（12-14）、`26.1212.32238`（12-16，macOS，内置 CLI 0.177.1）。
+- **Desktop app tools 仍在，但外部调用仍是未支持路径**。`codex-app-tools` 插件（`codex_app` 命名空间）提供 `create_thread`、`send_message_to_thread`、`read_thread`、`fork_thread`：
+  - #61734：外部集成调用返回 `-32000 Codex app tool request failed`，工具需在 renderer 执行，多数失败发生在 `dynamic_app_tool_renderer_execution_started` 之前；成功也只返回 `{threadId}`。
+  - #47425：`codex_app` MCP 通过 `CODEX_APP_TOOLS_PIPE_PATH`（只从父进程继承）连接 Desktop 的 app-tools 管道，并有 peer 检查，拒绝 daemon 派生的 node。
+  - #60138：`send_message_to_thread` 受 composer 的 `followUpQueueMode` 影响，运行中的会话被排队而不是 steer。
+  - #68606（12-16）：带 `model`/`thinking` 调用会永久改写目标会话保存的模型与推理强度。
+  - #67881（12-14，Windows `26.1209.5187.0`）：跨项目委派后恢复会话，权限档位会漂移。
+  - #62919 的 12-12 评论：在“已有 Desktop 工具权限的运行中 chat”内调用可以投递到同项目空闲会话并留下引用气泡；独立的本地伴随客户端仍没有入口。
+- **上游新增了跨平台的共享 app-server daemon**（`codex-rs/app-server-daemon/README.md`，main）：Linux、macOS、Windows 都支持；Windows 早期（0.147，见 #37450）报 “only supported on Unix platforms”。Windows 需要非提权终端且允许 breakaway；控制 socket 走 AF_UNIX，解析后超过 108 字节会退回内嵌 server。命令有 `codex app-server daemon start|restart|stop|version|update|enable-remote-control|bootstrap [--remote-control]`、`codex remote-control start|stop|pair`，Windows 代理是 `codex app-server proxy --sock`；控制 socket 位于 `CODEX_HOME/app-server-control/app-server-control.sock`，JSON-RPC over WebSocket。
+  - Desktop 仍然不连它：macOS 上 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 因 `codex_app` MCP 覆盖而失效（#41014、#41112）；#61773 的 11-16 评论记录 Desktop 运行时默认 control socket 拒连（10061）。用 `CODEX_APP_SERVER_WS_URL` 把 Desktop 重定向到共享 server 在 26.1117+ 是否仍有效，没有查到新的验证。
+- **`codex queue`** 已是官方 CLI 命令：`codex queue --thread <uuid> --message "…"`，只接文本，`--resume` 需要本地 daemon 或 `--remote`，resume 失败只打印警告仍以 0 退出；没有 turnId 或状态观测（#61773）。
+- 新社区项目 [codex-mcp-bridge](https://github.com/buidangminh23/codex-mcp-bridge) v2.7.11（12-11）走的是运行中 Codex chat 的 Desktop 工具权限投递（见上），不是独立客户端。
+
 ## 对 Agent Bridge 的意义
 
 - 目前没有任何项目在 26.1117 上恢复对“桌面已打开会话”的完整控制。
-- 最接近完整的是共享 app-server 重定向：Bridge 本身已运行 `codex app-server --listen`，如果 Desktop 也连到同一个 server，就只有一个 writer。这需要在 Windows 26.1117 上实测，并且要接受“由我们带环境变量启动 Desktop”和接口未文档化的风险。
+- 最接近完整的是共享 app-server 重定向：Bridge 本身已运行 `codex app-server --listen`，如果 Desktop 也连到同一个 server，就只有一个 writer。这需要在 Windows 26.1117 上实测，并且要接受“由我们带环境变量启动 Desktop”和接口未文档化的风险。上游的 managed daemon 给了这条路一个官方底座，但 Desktop 端仍未接入。
 - 退而求其次：冲突时明确报错（会话被 Codex App 占用），或用 `codex queue` 向空闲的桌面会话投递消息。
+- 0.7.22 的 `thread-follower-*` 已无对象；`create_thread` 用的 `codex-app-tools-*` 管道协议名未变，但外部调用是否仍被接受需在 Windows 26.12xx 上实测。先做只读核对：Desktop 版本、是否存在 `codex-ipc` 与 `codex-app-tools-*` 管道、捆绑 CLI 版本、`codex app-server daemon version`。
