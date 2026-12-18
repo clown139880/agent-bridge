@@ -67,9 +67,14 @@ export const config = {
   // spawn and can rotate it between turns. Keep this configured value as a hint.
   codexCommand: process.env.CODEX_COMMAND ?? "codex",
   appServerUrl: process.env.CODEX_APP_SERVER_URL ?? "ws://127.0.0.1:4500",
-  manageAppServer: process.env.CODEX_APP_SERVER_MANAGED !== "false",
+  // Shared mode drives the Codex Desktop's own App Server through the launcher that
+  // deploy/windows-native/install-codex-desktop-launcher.ps1 installs; it replaces both
+  // the Bridge-owned App Server and the retired codex-ipc follower.
+  desktopShared: isWindows && process.env.CODEX_DESKTOP_SHARED === "true",
+  manageAppServer: process.env.CODEX_APP_SERVER_MANAGED !== "false"
+    && !(isWindows && process.env.CODEX_DESKTOP_SHARED === "true"),
   desktopHome: process.env.CODEX_DESKTOP_HOME,
-  desktopIpc: isWindows && process.env.CODEX_DESKTOP_IPC !== "false",
+  desktopIpc: isWindows && process.env.CODEX_DESKTOP_IPC !== "false" && process.env.CODEX_DESKTOP_SHARED !== "true",
   desktopScanIntervalMs: Number(process.env.CODEX_DESKTOP_SCAN_INTERVAL_MS ?? "3000"),
   desktopReplayExisting: process.env.CODEX_DESKTOP_REPLAY_EXISTING === "true",
   claudeCommand: process.env.CLAUDE_COMMAND ?? "claude",

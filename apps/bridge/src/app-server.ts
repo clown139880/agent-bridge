@@ -24,6 +24,7 @@ import { CodexDesktop, desktopAppTool } from "./codex-desktop.js";
 import type { MemoryBootstrapFetcher } from "./memory-bootstrap.js";
 import { CodexRuntimeResolver, type CodexRuntime } from "./codex-runtime.js";
 import { managedAppServerUrl, stopManagedAppServer } from "./managed-app-server.js";
+import { desktopCodexHome, endpointFile, processAlive, readEndpoint } from "./codex-desktop-host.js";
 
 const log = pino({ name: "codex-app-server" });
 
@@ -166,6 +167,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   private rotating = false;
   private runtimeCommand: string;
   private serverUrl: string;
+  private serverToken?: string;
   private serverStartError?: Error;
   private readonly desktop?: CodexDesktop;
   async models(): Promise<import('@agent-bridge/protocol').CodexModelInfo[]> {
@@ -189,6 +191,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
       desktopScanIntervalMs?: number;
       desktopReplayExisting?: boolean;
       desktopIpc?: boolean;
+      /** Drive the Codex Desktop's own App Server through the launcher endpoint (see codex-desktop-host.ts). */
+      desktopShared?: boolean;
       fetchAttachment?: AttachmentFetcher;
       /** Core memory for a new thread's developer instructions. */
       memoryBootstrap?: MemoryBootstrapFetcher;
@@ -249,7 +253,9 @@ export class CodexAppServerAdapter implements AgentAdapter {
           // half-initialized connection alive beside the retry connection.
           this.socket.terminate();
         }
-        log.error({ error }, "Unable to initialize Codex App Server connection");
+        // A closed Desktop is an ordinary state in shared mode; keep polling for its next start quietly.
+        if ((error as { desktopClosed?: boolean }).desktopClosed) log.debug({ error }, "Waiting for Codex Desktop");
+        else log.error({ error }, "Unable to initialize Codex App Server connection");
         this.scheduleReconnect();
       });
     }
@@ -321,7 +327,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
       return;
     }
     let desktopCwd: string | undefined;
-    if (!this.subscribedThreads.has(sessionId) && this.desktopScanner) {
+    // A shared Desktop App Server runs the Desktop's own turns, so the Bridge can steer them.
+    if (!this.subscribedThreads.has(sessionId) && this.desktopScanner && !this.options.desktopShared) {
       await this.desktopScanner.refresh();
       if (this.desktopScanner.isThreadActive(sessionId)) {
         throw new Error("Codex Desktop is still running this session; wait for the current turn to finish before continuing from Matrix");
@@ -329,6 +336,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
       desktopCwd = this.desktopScanner.getThreadCwd(sessionId);
     }
     await this.ensureThreadSubscribed(sessionId);
+    if (this.activeThreads.has(sessionId) && !this.activeTurns.has(sessionId)) await this.syncActiveTurns([sessionId]);
     const activeTurnId = this.activeTurns.get(sessionId);
     if (activeTurnId && model) throw domainError("model_not_applicable", "model cannot be changed while steering an active turn");
     const input = await codexInput(text, attachments, this.options.fetchAttachment);
@@ -579,6 +587,14 @@ export class CodexAppServerAdapter implements AgentAdapter {
 
   private async startInternal(): Promise<void> {
     this.readyForUpdate = false;
+    if (this.options.desktopShared) {
+      // The Desktop's launcher publishes a fresh endpoint each time the Desktop starts its App Server.
+      const home = this.options.desktopHome ?? desktopCodexHome(process.env);
+      const endpoint = home ? readEndpoint(endpointFile(home)) : undefined;
+      if (!endpoint || !processAlive(endpoint.pid)) throw Object.assign(new Error("Codex Desktop is not running its shared App Server"), { desktopClosed: true });
+      this.serverUrl = endpoint.url;
+      this.serverToken = endpoint.token;
+    }
     if (this.options.manageServer && !this.child) {
       this.runtime = await this.runtimeResolver.resolve();
       this.runtimeCommand = this.runtime.command;
@@ -734,7 +750,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
   }
 
   private async connect(): Promise<void> {
-    const socket = new WebSocket(this.serverUrl);
+    const socket = new WebSocket(this.serverUrl,
+      this.serverToken ? { headers: { Authorization: `Bearer ${this.serverToken}` } } : undefined);
     this.socket = socket;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("App Server WebSocket connection timeout")), 10_000);
@@ -1383,7 +1400,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
         // start() schedules the next bounded attempt after clearing the
         // rejected promise. This catch prevents an unhandled rejection while
         // preserving the retry loop.
-        log.error({ error }, "Unable to reconnect to Codex App Server");
+        if (!(error as { desktopClosed?: boolean }).desktopClosed) log.error({ error }, "Unable to reconnect to Codex App Server");
       });
     }, this.options.reconnectMs);
   }

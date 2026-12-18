@@ -14,6 +14,7 @@ const client = new BridgeClient({
   manageAppServer: config.manageAppServer,
   desktopHome: config.desktopHome,
   desktopIpc: config.desktopIpc,
+  desktopShared: config.desktopShared,
   desktopScanIntervalMs: config.desktopScanIntervalMs,
   desktopReplayExisting: config.desktopReplayExisting,
   claudeCommand: config.claudeCommand,

@@ -72,6 +72,7 @@ export class BridgeClient {
     manageAppServer: boolean;
     desktopHome?: string;
     desktopIpc?: boolean;
+    desktopShared?: boolean;
     desktopScanIntervalMs: number;
     desktopReplayExisting: boolean;
     claudeCommand?: string;
@@ -123,6 +124,7 @@ export class BridgeClient {
         manageServer: options.manageAppServer,
         desktopHome: options.desktopHome,
         desktopIpc: options.desktopIpc,
+        desktopShared: options.desktopShared,
         desktopScanIntervalMs: options.desktopScanIntervalMs,
         desktopReplayExisting: options.desktopReplayExisting,
         fetchAttachment: makeAttachmentFetcher(options.url, options.token),
