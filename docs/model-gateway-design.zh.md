@@ -1,6 +1,6 @@
 # 设计：中央模型网关与多端模型配置
 
-状态（2026-12-25）：设计稿，待实现。设计与验收由本会话负责，开发由 qwen4 负责。相关文档：
+状态（2026-12-25）：Phase 1+2 已实现并部署（0.7.120）。相关文档：
 [secrets-design.zh.md](secrets-design.zh.md)、[tool-hub-design.zh.md](tool-hub-design.zh.md)、[todo.zh.md](todo.zh.md)、[approval-permissions.zh.md](approval-permissions.zh.md)。
 
 ## 1. 目标

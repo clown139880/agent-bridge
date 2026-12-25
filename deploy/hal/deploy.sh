@@ -30,7 +30,9 @@ gateway_env=/etc/agent-bridge/model-gateway.env
 gateway_enabled=false
 if [ -f "$gateway_env" ] && grep -qs '^MODEL_REGISTRY=/' "$gateway_env"; then
   gateway_enabled=true
-  units+=(agent-model-gateway.service)
+  # First in the array: systemctl handles arguments one at a time, and restarting the Bridge ends
+  # this script when it is hosted there, so the gateway must be queued before CP and the Bridge.
+  units=(agent-model-gateway.service "${units[@]}")
 fi
 gateway_port=$( { sed -n 's/^MODEL_GATEWAY_PORT=//p' "$gateway_env" 2>/dev/null || true; } | tail -n 1)
 gateway_port=${gateway_port:-8788}
