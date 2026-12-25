@@ -500,6 +500,22 @@ test("GET /api/v1/sessions/:id/model-usage aggregates the session and returns me
   } finally { await api?.close(); f.close(); }
 });
 
+test("summary counts a client-aborted request separately from an upstream failure", () => {
+  const f = fixture();
+  try {
+    f.requests.upsertRequest(baseRequest({
+      requestId: "req-aborted-before", sessionId: "sess-aborted",
+      servedProvider: null, servedModel: null, finalStatus: null, clientAborted: true,
+      tries: [{ provider: "relay-a", model: "ok" }],
+    }) as never, 1);
+    const payload = buildModelUsagePayload(f.requests, "sess-aborted", 20, true);
+    assert.equal(payload.summary.requestCount, 1);
+    assert.equal(payload.summary.servedCount, 0);
+    assert.equal(payload.summary.failedCount, 0, "a client abort before an upstream answer is not an upstream failure");
+    assert.equal(payload.summary.clientAbortedCount, 1);
+  } finally { f.close(); }
+});
+
 test("model-usage summary reports honest empty and not-configured states", () => {
   const f = fixture();
   try {

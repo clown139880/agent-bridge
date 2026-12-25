@@ -55,6 +55,10 @@ function RequestRow({ request, backfillEnabled }: { request: ModelUsageRequest; 
   const usage = request.usage;
   const hasLogs = usage.logs.length > 0;
   const errorLogs = usage.logs.filter((log) => log.type === 5);
+  const upstreamModels = [...new Set(usage.logs
+    .filter((log) => log.type === 2)
+    .map((log) => log.upstreamModelName ?? (log.modelName && log.modelName !== request.servedModel ? log.modelName : undefined))
+    .filter((value): value is string => Boolean(value)))];
   return <li className="model-request">
     <div className="model-request-head">
       <span className="model-request-model">{request.requestedModel ?? "未知模型"}{request.servedModel ? ` → ${request.servedModel}` : " → 未成功"}</span>
@@ -72,6 +76,7 @@ function RequestRow({ request, backfillEnabled }: { request: ModelUsageRequest; 
     <div className="model-request-usage">
       <span className={`model-usage-state ${usage.status}`}>{usageLabel(usage.status, backfillEnabled)}</span>
       {hasLogs && usage.totals && <span>{totalsText(usage.totals)}</span>}
+      {upstreamModels.length > 0 && <span className="hint">TokensAPI 上游模型 {upstreamModels.join(" / ")}</span>}
       {usage.missing.length > 0 && usage.status !== "pending" && <span className="hint">未找到 {usage.missing.length} 条计费日志</span>}
       {usage.lastError && <span className="hint">最近错误 {usage.lastError}</span>}
     </div>

@@ -462,9 +462,10 @@ export function buildModelUsagePayload(
   const actual = new Map<string, { provider: string | null; model: string; count: number }>();
   const requested = new Map<string, number>();
   const allLogs: ModelRequestUsageLog[] = [];
-  let servedCount = 0, clientAbortedCount = 0, fallbackCount = 0, cooldownSkipCount = 0, resolvedRequests = 0;
+  let servedCount = 0, failedCount = 0, clientAbortedCount = 0, fallbackCount = 0, cooldownSkipCount = 0, resolvedRequests = 0;
   for (const row of all) {
     if (row.servedModel) servedCount += 1;
+    else if (!row.clientAborted) failedCount += 1;
     if (row.clientAborted) clientAbortedCount += 1;
     if (isFallbackRow(row.attempts)) fallbackCount += 1;
     cooldownSkipCount += row.attempts.filter((attempt) => attempt.skipped === "cooldown").length;
@@ -492,7 +493,7 @@ export function buildModelUsagePayload(
     summary: {
       requestCount: all.length,
       servedCount,
-      failedCount: all.length - servedCount,
+      failedCount,
       clientAbortedCount,
       fallbackCount,
       cooldownSkipCount,

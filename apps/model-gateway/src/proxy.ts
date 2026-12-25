@@ -231,15 +231,6 @@ function attemptUpstream(
       const chunks: Buffer[] = [];
       let total = 0;
       let truncated = false;
-      response.on("data", (chunk: Buffer) => {
-        total += chunk.length;
-        if (total > MAX_ERROR_BODY) {
-          truncated = true;
-          response.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      });
       const collect = (): void => {
         const errorBody = Buffer.concat(chunks);
         finish({
@@ -253,8 +244,19 @@ function attemptUpstream(
           retryAfterMs: retryAfterMs(response.headers["retry-after"] as string | undefined, Date.now(), registry.defaults.max_cooldown_ms),
         });
       };
-      if (truncated) collect();
-      else response.on("end", collect);
+      response.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > MAX_ERROR_BODY) {
+          truncated = true;
+          // destroy() emits neither "end" nor (without an error) "error"; settle before closing.
+          collect();
+          response.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on("end", collect);
+      response.on("close", () => { if (!response.complete) collect(); });
       response.on("error", () => finish({ retryable: isRetryableStatus(status), status, transportError: "upstream error body unreadable" }));
     });
     request.setTimeout(firstByteMs, () => {

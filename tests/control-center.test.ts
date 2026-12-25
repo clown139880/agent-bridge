@@ -584,7 +584,9 @@ test("the model usage panel shows honest sync states and metadata without mislea
           { provider: "relay-a", model: "flaky", status: 503, ms: 5, cooldownMs: 40000, tokensApiRequestId: "oneapi-1" },
           { provider: "relay-a", model: "ok", status: 200, ms: 10, tokensApiRequestId: "oneapi-2" },
         ],
-        usage: { status: "done", attempts: 1, fetchedAt: 2000, totals, logs: [], missing: [] },
+        usage: { status: "done", attempts: 1, fetchedAt: 2000, totals, missing: [], logs: [
+          { tokensApiRequestId: "oneapi-2", type: 2, modelName: "ok", upstreamModelName: "deepseek-upstream", quota: 12 },
+        ] },
       },
       {
         requestId: "req-2", endpoint: "/v1/responses", attributionSource: "codex-turn-metadata", requestedModel: "primary",
@@ -608,4 +610,5 @@ test("the model usage panel shows honest sync states and metadata without mislea
   assert.match(withLogs, /primary → ok/);
   assert.match(withLogs, /输入 14/);
   assert.match(withLogs, /quota 12/);
+  assert.match(withLogs, /TokensAPI 上游模型 deepseek-upstream/);
 });

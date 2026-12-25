@@ -602,6 +602,28 @@ test("a normally completed request is not logged as client-aborted", async () =>
   server.closeAllConnections();
 });
 
+test("a retryable error body larger than the capture cap still falls back instead of hanging", async () => {
+  slots.a = (request, response) => {
+    const model = servedModelOf(request);
+    if (model === "flaky") {
+      response.writeHead(503, { "content-type": "text/plain" });
+      response.end("x".repeat(1_100_000));
+      return;
+    }
+    jsonResponder(200, { model })(request, response, 1);
+  };
+  const entries: ModelRequestLogRecord[] = [];
+  const gateway = await startGateway(registryYaml({ cooldown_ms: 60_000, max_cooldown_ms: 60_000 }), new Cooldowns(),
+    { write: (record) => { entries.push(record); } });
+  try {
+    const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as { model: string }).model, "ok");
+    assert.deepEqual(entries[0]!.tries.map((item) => `${item.model}:${item.status}`), ["flaky:503", "ok:200"]);
+    assert.ok((entries[0]!.tries[0]!.cooldownMs ?? 0) > 0);
+  } finally { await gateway.close(); }
+});
+
 test("attribution priority: explicit bridge header > Codex metadata > thread/session id > Claude native", () => {
   assert.deepEqual(
     parseAttribution({ "x-agent-bridge-session": "bridge-1", "x-codex-turn-metadata": JSON.stringify({ thread_id: "codex-1" }),
