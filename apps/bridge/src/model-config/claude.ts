@@ -77,9 +77,9 @@ export async function applyClaude(desired: ClaudeDesired, previousAuthFields?: s
   const next = serializeJson({ ...read.json, env: nextEnv });
   if (current !== null && next === current) return { result: { agent: "claude-code", status: "unchanged", changed: false, files: [file] }, authFields: fields };
   const backup = await ensureBackup(file);
-  await atomicWrite(file, Buffer.from(next, "utf8"));
+  await atomicWrite(file, Buffer.from(next, "utf8"), { mode: 0o600 });
   if ((await readFileOrNull(file))?.toString("utf8") !== next) {
-    if (current !== null) await atomicWrite(file, Buffer.from(current, "utf8"));
+    if (current !== null) await atomicWrite(file, Buffer.from(current, "utf8"), { mode: 0o600 });
     return { result: failed("read-back verification failed; previous content restored") };
   }
   return {
@@ -119,10 +119,10 @@ export async function revertClaude(managedFields: string[], options: { baselineE
   }
   const next = serializeJson(currentRead.json);
   if (next === current) return { agent: "claude-code", status: "unchanged", changed: false, files: [file] };
-  await atomicWrite(file, Buffer.from(next, "utf8"));
+  await atomicWrite(file, Buffer.from(next, "utf8"), { mode: 0o600 });
   if ((await readFileOrNull(file))?.toString("utf8") !== next) {
     // Same rule as apply: never leave a half-written file behind.
-    await atomicWrite(file, Buffer.from(current, "utf8"));
+    await atomicWrite(file, Buffer.from(current, "utf8"), { mode: 0o600 });
     return failed("read-back verification failed; previous content restored");
   }
   return { agent: "claude-code", status: "reverted", changed: true, files: [file] };

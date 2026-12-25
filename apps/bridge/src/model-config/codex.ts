@@ -219,10 +219,10 @@ function failed(error: string): ModelConfigAgentResult {
 }
 
 async function writeVerified(file: string, text: string, fallback: string | null): Promise<string | null> {
-  await atomicWrite(file, Buffer.from(text, "utf8"));
+  await atomicWrite(file, Buffer.from(text, "utf8"), { mode: 0o600 });
   const readBack = await readFileOrNull(file);
   if (readBack?.toString("utf8") === text) return null;
-  if (fallback !== null) await atomicWrite(file, Buffer.from(fallback, "utf8"));
+  if (fallback !== null) await atomicWrite(file, Buffer.from(fallback, "utf8"), { mode: 0o600 });
   return "read-back verification failed; previous content restored";
 }
 

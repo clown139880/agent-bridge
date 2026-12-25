@@ -86,9 +86,9 @@ export async function applyPi(desired: PiDesired): Promise<ModelConfigAgentResul
   });
   if (current !== null && next === current) return { agent: "pi", status: "unchanged", changed: false, files: [file] };
   const backup = await ensureBackup(file);
-  await atomicWrite(file, Buffer.from(next, "utf8"));
+  await atomicWrite(file, Buffer.from(next, "utf8"), { mode: 0o600 });
   if ((await readFileOrNull(file))?.toString("utf8") !== next) {
-    if (current !== null) await atomicWrite(file, Buffer.from(current, "utf8"));
+    if (current !== null) await atomicWrite(file, Buffer.from(current, "utf8"), { mode: 0o600 });
     return failed("read-back verification failed; previous content restored");
   }
   return { agent: "pi", status: "applied", changed: true, files: backup ? [file, backup] : [file] };
@@ -126,9 +126,9 @@ export async function revertPi(options: { baselineEmpty?: boolean } = {}): Promi
   }
   const next = serializeJson(json);
   if (next === current) return { agent: "pi", status: "unchanged", changed: false, files: [file] };
-  await atomicWrite(file, Buffer.from(next, "utf8"));
+  await atomicWrite(file, Buffer.from(next, "utf8"), { mode: 0o600 });
   if ((await readFileOrNull(file))?.toString("utf8") !== next) {
-    await atomicWrite(file, Buffer.from(current, "utf8"));
+    await atomicWrite(file, Buffer.from(current, "utf8"), { mode: 0o600 });
     return failed("read-back verification failed; previous content restored");
   }
   return { agent: "pi", status: "reverted", changed: true, files: [file] };

@@ -5,6 +5,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# A misconfigured keep-alive flood must not eat the host; the load-test peak was ~150 MB.
+MemoryMax=512M
 Type=simple
 WorkingDirectory=/root/agent-bridge
 ExecStart=/usr/bin/node /root/agent-bridge/apps/model-gateway/dist/index.js

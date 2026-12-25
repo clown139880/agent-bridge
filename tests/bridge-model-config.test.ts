@@ -254,6 +254,26 @@ test("restore(): CLI path reverts every managed agent and survives a missing bac
   box.cleanup();
 });
 
+test("applied files tighten to mode 0600 because they carry the gateway key", { skip: process.platform === "win32" }, async () => {
+  const box = sandbox();
+  for (const [file, content] of [
+    [codexFile(box.dir), 'model = "old"\n'],
+    [claudeFile(box.dir), JSON.stringify({ env: { OTHER: "1" } })],
+    [piFile(box.dir), JSON.stringify({ providers: {} })],
+  ] as Array<[string, string]>) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+    fs.chmodSync(file, 0o644);
+  }
+  const manager = new ModelConfigManager();
+  const result = await manager.handlePush(push({ "codex-cli": { model: "fast" }, "claude-code": { model: "sonnet" }, pi: { model: "m1" } }, { models: ["m1"] }));
+  assert.ok(result.results.every((r) => r.status === "applied"));
+  for (const file of [codexFile(box.dir), claudeFile(box.dir), piFile(box.dir)]) {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, `${path.basename(file)} must be 0600 after apply`);
+  }
+  box.cleanup();
+});
+
 test("codex: reverting a file we created strips only managed fields and keeps user config added later", async () => {
   const box = sandbox();
   const manager = new ModelConfigManager();
