@@ -127,4 +127,3 @@ export async function revertClaude(managedFields: string[], options: { baselineE
   }
   return { agent: "claude-code", status: "reverted", changed: true, files: [file] };
 }
-
