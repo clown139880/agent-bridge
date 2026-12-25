@@ -472,3 +472,28 @@ test("a client that disconnects before the first upstream byte cancels upstream 
   assert.equal((await gateway.request("/health")).status, 200, "gateway still healthy");
   await gateway.close();
 });
+
+test("a client that vanishes during a retryable error body does not cool the candidate down", async () => {
+  const cooldowns = new Cooldowns();
+  const gateway = await startGateway(registryYaml(), cooldowns);
+  const port = Number(new URL(gateway.base).port);
+  // 503 answered as a slow chunked body: the gateway is mid-collect when the client leaves.
+  slots.a = (_request, response) => {
+    response.writeHead(503, { "content-type": "application/json" });
+    const timer = setInterval(() => {
+      if (response.destroyed || response.writableEnded) { clearInterval(timer); return; }
+      response.write(JSON.stringify({ error: { message: "x".repeat(64) } }) + "\n");
+    }, 30);
+    timer.unref();
+  };
+  const client = http.request({ host: "127.0.0.1", port, path: "/v1/responses", method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${GATEWAY_KEY}` } });
+  client.on("error", () => {});
+  client.end(JSON.stringify({ model: "gone-503" }));
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  client.destroy();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(cooldowns.blocked("relay-a/gone-503", Date.now()), 0, "a cancel during the error body is not the upstream's failure");
+  assert.equal((await gateway.request("/health")).status, 200);
+  await gateway.close();
+});

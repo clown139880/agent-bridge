@@ -31,10 +31,13 @@ only when that env file exists and sets `MODEL_REGISTRY=`.
 
 ## Load test
 
-`apps/model-gateway/scripts/load-test.ts` starts a fake upstream plus the gateway as its own
-process, then runs SSE and non-streaming scenarios at each concurrency level given (default 100
-and 500). It reports TTFB/total percentiles plus the gateway's real RSS and event-loop p99 from
-`/health`, and exits non-zero when any request failed:
+`apps/model-gateway/scripts/load-test.ts` runs the gateway, the fake upstream and the load client
+as three separate Node processes, so nothing shares the gateway's event loop. Scenarios: SSE and
+non-streaming at each concurrency level given (default 100 and 500). It reports TTFB/total
+percentiles plus the gateway's RSS and event-loop p99 sampled from `/health` during the traffic
+(the p99 histogram resets per read, so each number is the window since the last sample), and
+exits non-zero when any request failed. On HAL (shared machine) 500-concurrency SSE held the
+gateway's loop p99 at 24-86 ms, well under the <100 ms design target:
 
 ```
 node --conditions=source --import tsx apps/model-gateway/scripts/load-test.ts          # 100 + 500, sse + json

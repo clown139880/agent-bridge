@@ -160,7 +160,9 @@ async function handle(
       service: "model-gateway",
       version: settings.version,
       rss_mb: Math.round((process.memoryUsage.rss() / 1048576) * 10) / 10,
-      event_loop_p99_ms: Math.round((loopDelay.percentile(99) ?? 0) / 1e6 * 100) / 100,
+      // Per-interval window: reset after each read so a burst long ago does not stain every later
+      // reading (without this, percentiles are the process-lifetime histogram).
+      event_loop_p99_ms: (() => { const p99 = Math.round((loopDelay.percentile(99) ?? 0) / 1e6 * 100) / 100; loopDelay.reset(); return p99; })(),
     });
     return;
   }

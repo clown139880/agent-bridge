@@ -99,6 +99,7 @@ export async function revertPi(options: { baselineEmpty?: boolean } = {}): Promi
   const file = piModelsPath();
   const current = (await readFileOrNull(file))?.toString("utf8") ?? null;
   if (current === null) return { agent: "pi", status: "unchanged", changed: false };
+  let baselineProvider: unknown;
   let baselineHasProvider = false;
   if (!options.baselineEmpty) {
     const backup = await readBackup(file);
@@ -106,13 +107,16 @@ export async function revertPi(options: { baselineEmpty?: boolean } = {}): Promi
     const originalRead = readModelsFile(backup.toString("utf8"));
     if (typeof originalRead === "string") return failed(`baseline backup is unusable: ${originalRead}`);
     baselineHasProvider = Object.prototype.hasOwnProperty.call(originalRead.providers, PI_PROVIDER);
+    baselineProvider = originalRead.providers[PI_PROVIDER];
   }
   const currentRead = readModelsFile(current);
   if (typeof currentRead === "string") return failed(currentRead);
 
-  // Remove only our provider; providers the user added since stay untouched.
+  // Restore the provider exactly as the baseline had it (or drop ours); providers the user
+  // added since stay untouched.
   const providers = { ...currentRead.providers };
-  if (!baselineHasProvider) delete providers[PI_PROVIDER];
+  if (baselineHasProvider) providers[PI_PROVIDER] = baselineProvider;
+  else delete providers[PI_PROVIDER];
   const json = { ...currentRead.json };
   if (Object.keys(providers).length === 0) delete json.providers;
   else json.providers = providers;

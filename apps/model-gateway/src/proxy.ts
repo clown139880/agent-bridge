@@ -337,6 +337,8 @@ export async function serveModelRequest(
     lastFailure = result;
     anyTimedOut ||= result.timedOut === true;
     if (result.retryable) {
+      // The client can vanish while we collect the error body; that is not the upstream's failure.
+      if (aborted.value) return { served: false, clientAborted: true, tries };
       attempt.cooldownMs = deps.cooldowns.recordFailure(candidate.key, Date.now(),
         { cooldownMs: registry.defaults.cooldown_ms, maxCooldownMs: registry.defaults.max_cooldown_ms }, result.retryAfterMs);
       continue;

@@ -319,6 +319,22 @@ test("pi: reverting a file we created keeps user providers added after apply", a
   box.cleanup();
 });
 
+test("pi: revert restores a baseline providers.agent-bridge verbatim, not the gateway values", async () => {
+  const box = sandbox();
+  fs.mkdirSync(path.dirname(piFile(box.dir)), { recursive: true });
+  const legacy = { baseUrl: "http://manual:1234/v1", apiKey: "manual-key", models: [{ id: "legacy", contextWindow: 1024 }] };
+  fs.writeFileSync(piFile(box.dir), JSON.stringify({ providers: { tokensapi: { models: [{ id: "t" }] }, [PI_PROVIDER]: legacy } }, null, 2));
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push({ pi: { model: "m1" } }, { models: ["m1"] }));
+  const managed = JSON.parse(fs.readFileSync(piFile(box.dir), "utf8")).providers[PI_PROVIDER];
+  assert.equal(managed.baseUrl, "http://gw.lan:8788/v1", "apply rewrote the provider");
+  await manager.handlePush(push({}));
+  const back = JSON.parse(fs.readFileSync(piFile(box.dir), "utf8"));
+  assert.deepEqual(back.providers[PI_PROVIDER], legacy, "revert puts the baseline provider back object-for-object");
+  assert.deepEqual(back.providers.tokensapi, { models: [{ id: "t" }] });
+  box.cleanup();
+});
+
 test("pi: models.json advertises every pushed route id, not just catalog entries", async () => {
   const box = sandbox();
   const manager = new ModelConfigManager();
