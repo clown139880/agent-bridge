@@ -111,25 +111,50 @@ test("codex: invalid TOML fails without touching the file", async () => {
 });
 
 
-test("codex: compat model catalog lists pushed routes, uses standard function tools, and restores baseline catalog path", async () => {
+test("codex: compat catalog maps route capabilities, disables undeclared services, and restores baseline catalog path", async () => {
   const box = sandbox();
   fs.mkdirSync(path.dirname(codexFile(box.dir)), { recursive: true });
   fs.writeFileSync(codexFile(box.dir), 'model = "mine"\nmodel_provider = "openai"\nmodel_catalog_json = "/custom/user-catalog.json"\n');
   const manager = new ModelConfigManager();
-  const result = await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: ["fast", "backup"], catalog: { backup: { id: "backup", contextWindow: 100000 } } }));
+  const routes = ["fast", "backup", "text-default"];
+  const catalogPatch = {
+    fast: { reasoning: true, input: ["text", "image"], contextWindow: 100000, maxTokens: 8000 },
+    backup: { reasoning: false, input: ["text"], contextWindow: 64000, maxTokens: 4096 },
+    "catalog-only": { contextWindow: 4096 },
+  };
+  const result = await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: routes, catalog: catalogPatch }));
   assert.equal(result.results.find((r) => r.agent === "codex-cli")!.status, "applied");
   const catalogFile = path.join(box.dir, "state", "codex-model-catalog.json");
   assert.equal(fs.statSync(catalogFile).mode & 0o777, 0o600, "catalog is private like other managed files");
   const catalog = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
-  assert.deepEqual(catalog.models.map((m: any) => m.slug).sort(), ["backup", "fast"]);
+  assert.deepEqual(catalog.models.map((m: any) => m.slug), ["fast", "backup", "text-default"], "route ids only, with the default first");
+  const fast = catalog.models.find((m: any) => m.slug === "fast");
+  assert.equal(fast.context_window, 100000);
+  assert.equal(fast.max_context_window, 100000);
+  assert.deepEqual(fast.input_modalities, ["text", "image"]);
+  assert.equal(fast.default_reasoning_level, "medium");
+  assert.deepEqual(fast.supported_reasoning_levels.map((level: any) => level.effort), ["low", "medium", "high", "max"]);
+  const backup = catalog.models.find((m: any) => m.slug === "backup");
+  assert.equal(backup.context_window, 64000);
+  assert.deepEqual(backup.input_modalities, ["text"]);
+  assert.equal(backup.default_reasoning_level, "none");
+  assert.deepEqual(backup.supported_reasoning_levels, []);
+  const defaults = catalog.models.find((m: any) => m.slug === "text-default");
+  assert.equal(defaults.context_window, 262144);
+  assert.deepEqual(defaults.input_modalities, ["text"]);
   for (const model of catalog.models) {
     assert.equal("tool_mode" in model, false, "no code-mode-only tool restriction");
     assert.equal("apply_patch_tool_type" in model, false, "no freeform grammar patch tool");
-    assert.equal(typeof model.base_instructions, "string");
+    assert.equal(model.supports_search_tool, false, "registry metadata does not declare search support");
+    assert.deepEqual(model.additional_speed_tiers, []);
+    assert.deepEqual(model.service_tiers, []);
+    assert.match(model.base_instructions, /exec_command/);
+    assert.match(model.base_instructions, /apply_patch/);
+    assert.match(model.base_instructions, /sandbox and approval/);
   }
   const text = fs.readFileSync(codexFile(box.dir), "utf8");
   assert.match(text, new RegExp(`^model_catalog_json = ${JSON.stringify(catalogFile).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
-  const again = await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: ["fast", "backup"], catalog: { backup: { id: "backup", contextWindow: 100000 } } }));
+  const again = await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: routes, catalog: catalogPatch }));
   assert.equal(again.results.find((r) => r.agent === "codex-cli")!.status, "unchanged");
   const reverted = await manager.handlePush(push({}));
   assert.equal(reverted.results.find((r) => r.agent === "codex-cli")!.status, "reverted");
@@ -138,6 +163,68 @@ test("codex: compat model catalog lists pushed routes, uses standard function to
   assert.ok(back.includes('model_provider = "openai"'));
   assert.ok(back.includes('model_catalog_json = "/custom/user-catalog.json"'));
   assert.equal(fs.existsSync(catalogFile), false, "managed catalog removed on revert");
+  box.cleanup();
+});
+
+test("codex: a config write failure rolls back the already-written catalog", async () => {
+  const box = sandbox();
+  fs.mkdirSync(path.dirname(codexFile(box.dir)), { recursive: true });
+  fs.writeFileSync(codexFile(box.dir), 'model = "mine"\n');
+  const catalogFile = path.join(box.dir, "state", "codex-model-catalog.json");
+  fs.mkdirSync(path.dirname(catalogFile), { recursive: true });
+  fs.writeFileSync(catalogFile, '{"sentinel":"before"}\n');
+  const originalRename = fs.promises.rename;
+  let failConfigRename = true;
+  fs.promises.rename = async (oldPath, newPath) => {
+    if (failConfigRename && String(newPath) === codexFile(box.dir)) {
+      failConfigRename = false;
+      throw Object.assign(new Error("injected config rename failure"), { code: "EIO" });
+    }
+    return await originalRename(oldPath, newPath);
+  };
+  try {
+    const result = await new ModelConfigManager().handlePush(push({ "codex-cli": { model: "fast" } }, { models: ["fast"] }));
+    const codex = result.results.find((r) => r.agent === "codex-cli")!;
+    assert.equal(codex.status, "failed");
+    assert.match(codex.error ?? "", /previous content restored/);
+  } finally {
+    fs.promises.rename = originalRename;
+  }
+  assert.equal(fs.readFileSync(codexFile(box.dir), "utf8"), 'model = "mine"\n');
+  assert.equal(fs.readFileSync(catalogFile, "utf8"), '{"sentinel":"before"}\n');
+  box.cleanup();
+});
+
+test("codex: revert restores a pre-existing catalog referenced by the baseline config", async () => {
+  const box = sandbox();
+  fs.mkdirSync(path.dirname(codexFile(box.dir)), { recursive: true });
+  const catalogFile = path.join(box.dir, "state", "codex-model-catalog.json");
+  fs.mkdirSync(path.dirname(catalogFile), { recursive: true });
+  const originalCatalog = '{"models":[{"slug":"user-model"}]}\n';
+  fs.writeFileSync(catalogFile, originalCatalog);
+  fs.writeFileSync(codexFile(box.dir), `model = "mine"\nmodel_provider = "openai"\nmodel_catalog_json = ${JSON.stringify(catalogFile)}\n`);
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: ["fast"] }));
+  assert.notEqual(fs.readFileSync(catalogFile, "utf8"), originalCatalog);
+  const reverted = await manager.handlePush(push({}));
+  assert.equal(reverted.results.find((r) => r.agent === "codex-cli")!.status, "reverted");
+  assert.equal(fs.readFileSync(catalogFile, "utf8"), originalCatalog);
+  assert.match(fs.readFileSync(codexFile(box.dir), "utf8"), new RegExp(`^model_catalog_json = ${JSON.stringify(catalogFile).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+  box.cleanup();
+});
+
+test("codex: revert removes the generated catalog when the user deleted config.toml after apply", async () => {
+  const box = sandbox();
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: ["fast"] }));
+  const catalogFile = path.join(box.dir, "state", "codex-model-catalog.json");
+  assert.equal(fs.existsSync(catalogFile), true);
+  fs.rmSync(codexFile(box.dir), { force: true });
+  const reverted = await manager.handlePush(push({}));
+  const codex = reverted.results.find((r) => r.agent === "codex-cli")!;
+  assert.equal(codex.status, "reverted");
+  assert.equal(codex.changed, true);
+  assert.equal(fs.existsSync(catalogFile), false);
   box.cleanup();
 });
 
@@ -309,6 +396,7 @@ test("codex: reverting a file we created strips only managed fields and keeps us
   const box = sandbox();
   const manager = new ModelConfigManager();
   assert.equal((await manager.handlePush(push({ "codex-cli": { model: "fast" } }))).results[0]!.status, "applied");
+  assert.equal((await manager.handlePush(push({ "codex-cli": { model: "fast" } }))).results[0]!.status, "unchanged");
   assert.ok(!fs.existsSync(codexFile(box.dir) + ".agent-bridge.bak"), "a created file has no baseline backup");
   // A user-added table plus a key that is top-level in TOML terms (it must precede any table header).
   fs.appendFileSync(codexFile(box.dir), '\n[model_providers.mine]\nbase_url = "http://mine/v1"\n');

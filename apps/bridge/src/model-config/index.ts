@@ -84,11 +84,12 @@ export class ModelConfigManager {
     const file = targetFile(agent);
     // Baseline “file existed when we first touched it” is judged at apply time, fresh after a revert.
     const existed = fs.existsSync(file);
+    const baselineExisted = previous?.mode === "managed" ? previous.existed : existed;
     const env = { model: desired.model, gatewayUrl: push.gatewayUrl.replace(/\/+$/, ""), gatewayKey: push.gatewayKey };
     let result: ModelConfigAgentResult;
     let authFields: string[] | undefined;
     if (agent === "codex-cli") {
-      result = await applyCodex({ ...env, modelIds: [...(push.models ?? []), ...Object.keys(push.catalog ?? {})] });
+      result = await applyCodex({ ...env, modelIds: push.models ?? [], catalog: push.catalog, baselineEmpty: !baselineExisted });
     } else if (agent === "claude-code") {
       const outcome = await applyClaude(env, previous?.mode === "managed" ? previous.authFields : undefined);
       result = outcome.result;
@@ -100,7 +101,7 @@ export class ModelConfigManager {
       const record: AgentState = {
         file,
         backup: result.files?.find((f) => f.endsWith(".agent-bridge.bak")) ?? previous?.backup,
-        existed,
+        existed: baselineExisted,
         revision: push.revision,
         appliedAt: Date.now(),
         mode: "managed",
