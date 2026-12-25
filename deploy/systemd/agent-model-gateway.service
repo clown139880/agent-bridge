@@ -1,6 +1,5 @@
 [Unit]
 Description=Agent Bridge central model gateway
-Documentation=docs/model-gateway-design.zh.md
 After=network-online.target
 Wants=network-online.target
 

@@ -167,6 +167,9 @@ for timer in "${timers[@]}"; do
 done
 if [ "$gateway_enabled" = true ]; then
   systemctl is-enabled --quiet agent-model-gateway.service || systemctl enable agent-model-gateway.service
+  # Start it right away too: the queued restart below can be interrupted when a caller hosted by
+  # the Bridge is terminated, and a freshly enabled unit must not be left inactive.
+  systemctl is-active --quiet agent-model-gateway.service || systemctl start agent-model-gateway.service
   log "model gateway is enabled (port $gateway_port)"
 fi
 # 0.7 replaced abctl (packages/cli) with /mcp/bridge; drop the link this script used to create.

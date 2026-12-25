@@ -20,6 +20,7 @@ const control = new ControlPlane(store, {
   retention: config.retention,
   sse: config.sse,
   bridgeUpdate: config.bridgeUpdate,
+  modelConfig: config.modelConfig,
   webhook: config.webhook,
   noticeTarget: config.noticeTarget,
   fleetNoticeTarget: config.fleetNoticeTarget,
