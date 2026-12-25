@@ -94,7 +94,7 @@ export class ModelConfigManager {
       result = outcome.result;
       authFields = outcome.authFields;
     } else {
-      result = await applyPi({ ...env, modelIds: Object.keys(push.catalog ?? {}), catalog: push.catalog });
+      result = await applyPi({ ...env, modelIds: [...(push.models ?? []), ...Object.keys(push.catalog ?? {})], catalog: push.catalog });
     }
     if (result.status !== "failed") {
       const record: AgentState = {
@@ -113,10 +113,10 @@ export class ModelConfigManager {
   }
 
   private async revertAgent(agent: ModelConfigAgent, previous: AgentState): Promise<ModelConfigAgentResult> {
-    const createdManagedFile = previous.existed === false;
-    if (agent === "codex-cli") return await revertCodex({ createdManagedFile });
-    if (agent === "claude-code") return await revertClaude(previous.authFields ?? [], { createdManagedFile });
-    return await revertPi({ createdManagedFile });
+    const baselineEmpty = previous.existed === false;
+    if (agent === "codex-cli") return await revertCodex({ baselineEmpty });
+    if (agent === "claude-code") return await revertClaude(previous.authFields ?? [], { baselineEmpty });
+    return await revertPi({ baselineEmpty });
   }
 
   /** Local CLI restore: revert every agent we currently manage (or just the named subset). */

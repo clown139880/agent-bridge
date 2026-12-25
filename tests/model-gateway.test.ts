@@ -16,6 +16,8 @@ interface RecordedRequest {
   method: string;
   headers: http.IncomingHttpHeaders;
   body: string;
+  /** Resolves true when the connection died before the upstream finished answering. */
+  closedEarly: Promise<boolean>;
 }
 
 type Responder = (request: RecordedRequest, response: http.ServerResponse, attempt: number) => void;
@@ -31,7 +33,11 @@ async function startUpstream(responder: Responder): Promise<{ port: number; requ
       const body = Buffer.concat(chunks).toString("utf8");
       let model = "";
       try { model = String(JSON.parse(body).model ?? ""); } catch { /* opaque */ }
-      const record: RecordedRequest = { path: request.url ?? "", method: request.method ?? "", headers: request.headers, body };
+      const closedEarly = new Promise<boolean>((resolve) => {
+        if (response.writableFinished) return resolve(false);
+        response.once("close", () => resolve(!response.writableFinished));
+      });
+      const record: RecordedRequest = { path: request.url ?? "", method: request.method ?? "", headers: request.headers, body, closedEarly };
       requests.push(record);
       const attempt = (perAttempt.get(`${request.url}:${model}`) ?? 0) + 1;
       perAttempt.set(`${request.url}:${model}`, attempt);
@@ -414,4 +420,55 @@ test("cooldown backoff doubles, honors Retry-After, caps, and resets on success"
   cooldowns.recordSuccess("p/m");
   assert.equal(cooldowns.blocked("p/m", now), 0);
   assert.equal(cooldowns.recordFailure("p/m", now, settings), 100, "failure count reset");
+});
+
+test("a client that disconnects before the first upstream byte cancels upstream without penalising it", async () => {
+  const cooldowns = new Cooldowns();
+  const gateway = await startGateway(registryYaml(), cooldowns);
+  const port = Number(new URL(gateway.base).port);
+  // Upstream stalls on response headers long past any client patience.
+  slots.a = (_request, response) => {
+    const timer = setTimeout(() => {
+      if (!response.destroyed && !response.writableEnded) {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ id: "late" }));
+      }
+    }, 30_000);
+    timer.unref();
+  };
+  const began = relayRequests.a.length;
+  const client = http.request({ host: "127.0.0.1", port, path: "/v1/responses", method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${GATEWAY_KEY}` } }, () => {
+    // The gateway must never answer a vanished client; any response here is a bug, not a failure.
+  });
+  client.on("error", () => { /* self-inflicted destroy */ });
+  client.end(JSON.stringify({ model: "client-gone", stream: true }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  client.destroy();
+  const seen = await new Promise<boolean>(async (resolve) => {
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const record = relayRequests.a.slice(began).find((entry) => entry.body.includes("client-gone"));
+      if (record) return resolve(await Promise.race([record.closedEarly, new Promise<boolean>((r) => setTimeout(() => r(false), 500))]));
+    }
+    resolve(false);
+  });
+  assert.equal(seen, true, "the upstream request was destroyed when the client vanished");
+  assert.equal(cooldowns.blocked("relay-a/client-gone", Date.now()), 0, "a client cancel is not the upstream's failure");
+
+  // The gateway must stay perfectly usable afterwards.
+  slots.a = jsonResponder(200, { id: "back" });
+  const after = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "client-gone" }) });
+  assert.equal(after.status, 200);
+  assert.equal((await after.json() as { id: string }).id, "back");
+
+  // A half-sent body then disconnect must not wedge the handler either.
+  const half = http.request({ host: "127.0.0.1", port, path: "/v1/responses", method: "POST",
+    headers: { "content-type": "application/json", "content-length": "5000", authorization: `Bearer ${GATEWAY_KEY}` } });
+  half.on("error", () => {});
+  half.write('{"model": "client-gone"');
+  half.destroy();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await gateway.request("/health")).status, 200, "gateway still healthy");
+  await gateway.close();
 });

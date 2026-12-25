@@ -49,11 +49,26 @@ function sendJson(response: http.ServerResponse, status: number, body: unknown, 
   response.end(json);
 }
 
-function readJsonBody(request: http.IncomingMessage, maxBytes: number): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; tooLarge: boolean; error: ReturnType<typeof badRequest> | ReturnType<typeof payloadTooLarge> }> {
+type BodyResult =
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; tooLarge: boolean; clientGone?: boolean; error: ReturnType<typeof badRequest> | ReturnType<typeof payloadTooLarge> };
+
+function readJsonBody(request: http.IncomingMessage, maxBytes: number): Promise<BodyResult> {
   return new Promise((resolve) => {
+    let settled = false;
+    const settle = (value: BodyResult): void => {
+      if (settled) return;
+      settled = true;
+      request.off("close", onGone);
+      resolve(value);
+    };
+    // A client that disconnects mid-body leaves neither "end" nor "error" in time: settle as gone
+    // and let the caller skip the response instead of holding the handler open.
+    const onGone = (): void => settle({ ok: false, tooLarge: false, clientGone: true, error: badRequest("client disconnected") });
+    request.once("close", onGone);
     const declared = Number(request.headers["content-length"] ?? "0");
     if (declared > maxBytes) {
-      resolve({ ok: false, tooLarge: true, error: payloadTooLarge(maxBytes) });
+      settle({ ok: false, tooLarge: true, error: payloadTooLarge(maxBytes) });
       return;
     }
     const chunks: Buffer[] = [];
@@ -61,19 +76,20 @@ function readJsonBody(request: http.IncomingMessage, maxBytes: number): Promise<
     request.on("data", (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
-        resolve({ ok: false, tooLarge: true, error: payloadTooLarge(maxBytes) });
+        settle({ ok: false, tooLarge: true, error: payloadTooLarge(maxBytes) });
         return;
       }
       chunks.push(chunk);
     });
-    request.on("error", () => resolve({ ok: false, tooLarge: false, error: badRequest("unreadable request body") }));
+    request.on("error", () => settle({ ok: false, tooLarge: false, error: badRequest("unreadable request body") }));
     request.on("end", () => {
+      request.off("close", onGone);
       try {
         const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (!value || typeof value !== "object" || Array.isArray(value)) resolve({ ok: false, tooLarge: false, error: badRequest("request body must be a JSON object") });
-        else resolve({ ok: true, value: value as Record<string, unknown> });
+        if (!value || typeof value !== "object" || Array.isArray(value)) settle({ ok: false, tooLarge: false, error: badRequest("request body must be a JSON object") });
+        else settle({ ok: true, value: value as Record<string, unknown> });
       } catch {
-        resolve({ ok: false, tooLarge: false, error: badRequest("request body is not valid JSON") });
+        settle({ ok: false, tooLarge: false, error: badRequest("request body is not valid JSON") });
       }
     });
   });
@@ -180,6 +196,7 @@ async function handle(
 
   const bodyResult = await readJsonBody(request, registry.defaults.max_body_bytes);
   if (!bodyResult.ok) {
+    if (bodyResult.clientGone) return; // the peer is gone; there is nobody to answer
     if (bodyResult.tooLarge) {
       // The unread body would desync the keep-alive stream: answer, then close the connection.
       response.writeHead(bodyResult.error.status, { "content-type": "application/json", "connection": "close" });

@@ -232,6 +232,8 @@ export interface ModelConfigPushMessage {
   gatewayKey: string;
   /** 仅包含需要启用的 agent；未列出的已管理 agent 表示“还原” */
   agents: Partial<Record<ModelConfigAgent, ModelConfigAgentDesired>>;
+  /** registry.routes 的全部 key（排序后）；Pi models.json 必须包含所有路由名，而不只是 catalog 里出现的 */
+  models?: string[];
   /** 可选 Pi 模型元数据（来自 registry.catalog），用于生成 models.json；可省略走默认 */
   catalog?: Record<string, { reasoning?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number }>;
 }
@@ -264,7 +266,7 @@ Control Plane 行为：
 - 在 Bridge 注册完成（`registered` 后）遇到声明 `model-config` 的 Bridge，立即发送当前期望配置（如果路由表与网关配置齐全）。
 - 路由表 `revision` 变化时，向所有在线且支持 `model-config` 的 Bridge 发送；相同 revision 但新连接/重连的 Bridge 也重发（Bridge 自行比较文件内容做幂等，处理人工改动导致的漂移）。
 - 记录 Bridge 的 `model_config.result` 到日志（info/error），按 `machineId` 保存最近一次结果在内存中即可（v1 不建表）；**不记录 gatewayKey**。结果失败或 30 秒内未收到结果时，可每 60 秒重发一次（简单实现：定时器扫描未确认/失败的在线 Bridge；不要无限刷日志）。
-- 下发内容生成：只传当前 `agents` 表中列出的 agent，以及 `gatewayUrl`/`gatewayKey`/`catalog`。若某个曾经启用的 agent 从 `agents` 中移除，新的 push 不再包含它，Bridge 据此还原。
+- 下发内容生成：只传当前 `agents` 表中列出的 agent，以及 `gatewayUrl`/`gatewayKey`/`models`（排序后的全部 routes key）/`catalog`。若某个曾经启用的 agent 从 `agents` 中移除，新的 push 不再包含它，Bridge 据此还原。
 - 下发前确认 `gatewayUrl` 不是空串；`gatewayKey` 非空；否则跳过并记 warn。
 
 ## 7. Bridge 配置应用
@@ -338,7 +340,7 @@ http_headers = { Authorization = "Bearer <gatewayKey>" }
     ]
   }
   ```
-  `models` 应包含 registry 中所有 `routes` 的 key（以及 `agents.pi.model`，若不在 routes 中），使 Pi 的模型目录/切换器能看到；元数据优先用 push 里的 `catalog`，缺失时按 `{reasoning:true,input:["text"],contextWindow:262144,maxTokens:32768}` 默认值，或复用文件中相同 id 的其他 provider 条目的元数据。保留其他 provider 及其顺序；`providers.agent-bridge` 已存在时更新其字段并替换其 models 列表（不动其他 provider）。
+  `models` 应包含 push 里 `models` 字段（即 registry 所有 `routes` 的 key，控制面排序后下发；以及 `agents.pi.model`，若不在 routes 中），使 Pi 的模型目录/切换器能看到；元数据优先用 push 里的 `catalog`，缺失时按 `{reasoning:true,input:["text"],contextWindow:262144,maxTokens:32768}` 默认值，或复用文件中相同 id 的其他 provider 条目的元数据。保留其他 provider 及其顺序；`providers.agent-bridge` 已存在时更新其字段并替换其 models 列表（不动其他 provider）。
 - **Bridge 运行时默认 provider**：Pi adapter 默认用 `PI_PROVIDER`/`PI_MODEL`；配置应用成功后，Bridge 需让**新启动/重启的 Pi 会话**默认使用 `--provider agent-bridge --model <desired.model>`（调用方显式传入 `provider/id` 时仍尊重显式选择）。实现方式：给 `PiAdapter` 增加可更新的默认值设置器（如 `setDefaultModel(provider, model)`），由 model-config 模块在成功应用后调用；还原时清除覆盖、回到配置/env 默认值。已有 Pi 进程/会话不强制打断（新会话或下次重建生效）。模型目录缓存 TTL 5 分钟，可在配置应用后让 Pi adapter 失效缓存以便控制面立即可见。
 - JSON 格式：解析-修改-序列化（2 空格 + 末尾换行），原子写入；文件不存在可创建 `{ "providers": {} }` 再写入；非法 JSON 返回 failed。
 - 还原：恢复备份中的 `providers.agent-bridge`（原不存在则删除该 provider key），并清除 Bridge 运行时默认覆盖；其他 provider 保持不变。

@@ -22,6 +22,8 @@ providers:
   relay: { base_url: http://gw:8788, auth: bearer, key_ref: env:K }
 routes:
   fast: [relay/m1]
+  zeta: [relay/m3]
+  alpha: [relay/m2]
 catalog:
   m1: { contextWindow: 4096 }
 agents:
@@ -84,6 +86,7 @@ test("start pushes the current registry only to bridges with the model-config fe
   assert.equal(push.gatewayKey, "gateway-key", "key file content, trimmed, delivered over the trusted WS");
   assert.deepEqual(push.agents, { "codex-cli": { model: "fast" }, pi: { model: "fast" } });
   assert.deepEqual(push.catalog, { m1: { contextWindow: 4096 } });
+  assert.deepEqual(push.models, ["alpha", "fast", "zeta"], "every route key is advertised for Pi, sorted");
   const late = env.bridge("late2", true);
   const revision = push.revision;
   env.service.bridgeRegistered("late2", [MODEL_CONFIG_FEATURE]);

@@ -132,14 +132,30 @@ test("a watcher keeps the last good registry when the file turns invalid, and sw
     assert.equal(changes.length, 1);
 
     writeFileSync(file, "version: not-a-number\n");
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    assert.equal(errors.length >= 1, true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(errors.length, 1, "a persistently invalid file is reported once, not every poll");
     assert.equal(watcher.current()?.revision, initial?.revision, "invalid content must not replace memory");
 
+    writeFileSync(file, "version: also-bad\n\x00broken");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(errors.length, 2, "changed error text is reported again");
+    const sameAsBefore = errors.length;
+
     writeFileSync(file, VALID.replace("model: model-a\n", "model: model-b\n"));
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(watcher.current()?.revision !== initial?.revision, true);
-    assert.equal(changes.length, 2);
+    assert.equal(changes.length, 2, "the valid change lands exactly once");
+
+    // Recovery with unchanged content after a new break: announced once, error de-duplicated again.
+    const revisionNow = watcher.current()!.revision;
+    writeFileSync(file, "version: still-bad\n");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const errorsAfterBreak = errors.length;
+    assert.equal(errorsAfterBreak, sameAsBefore + 1, "one report for the identical repeated error");
+    writeFileSync(file, VALID.replace("model: model-a\n", "model: model-b\n"));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(changes.at(-1), revisionNow, "recovery re-announces the kept registry once");
+    assert.equal(errors.length, errorsAfterBreak, "recovery itself is not an error");
     watcher.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

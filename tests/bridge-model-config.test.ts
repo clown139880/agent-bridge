@@ -253,3 +253,97 @@ test("restore(): CLI path reverts every managed agent and survives a missing bac
   assert.equal(fs.existsSync(claudeFile(box.dir)), false);
   box.cleanup();
 });
+
+test("codex: reverting a file we created strips only managed fields and keeps user config added later", async () => {
+  const box = sandbox();
+  const manager = new ModelConfigManager();
+  assert.equal((await manager.handlePush(push({ "codex-cli": { model: "fast" } }))).results[0]!.status, "applied");
+  assert.ok(!fs.existsSync(codexFile(box.dir) + ".agent-bridge.bak"), "a created file has no baseline backup");
+  // A user-added table plus a key that is top-level in TOML terms (it must precede any table header).
+  fs.appendFileSync(codexFile(box.dir), '\n[model_providers.mine]\nbase_url = "http://mine/v1"\n');
+  const withTable = fs.readFileSync(codexFile(box.dir), "utf8").replace("# Managed by Agent Bridge model-config", 'approval_policy = "on-request" # mine\n\n# Managed by Agent Bridge model-config');
+  fs.writeFileSync(codexFile(box.dir), withTable);
+  const revert = await manager.handlePush(push({}));
+  assert.equal(revert.results.find((r) => r.agent === "codex-cli")!.status, "reverted");
+  assert.ok(fs.existsSync(codexFile(box.dir)), "user content keeps the file alive");
+  const text = fs.readFileSync(codexFile(box.dir), "utf8");
+  assert.ok(text.includes('approval_policy = "on-request" # mine'), "user keys before a new table survive");
+  assert.ok(text.includes("[model_providers.mine]"), "later user tables survive");
+  assert.ok(!text.includes("agent-bridge"), "managed provider table is gone");
+  assert.doesNotMatch(text, /^model\s*=/m);
+  assert.doesNotMatch(text, /^model_provider\s*=/m);
+  box.cleanup();
+});
+
+test("codex: reverting a created file with nothing left deletes it", async () => {
+  const box = sandbox();
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push({ "codex-cli": { model: "fast" } }));
+  assert.equal((await manager.handlePush(push({}))).results[0]!.status, "reverted");
+  assert.equal(fs.existsSync(codexFile(box.dir)), false, "baseline was absence, nothing user-owned remains");
+  box.cleanup();
+});
+
+test("claude: reverting a file we created keeps user keys added after apply", async () => {
+  const box = sandbox();
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push({ "claude-code": { model: "sonnet" } }));
+  const file = claudeFile(box.dir);
+  const json = JSON.parse(fs.readFileSync(file, "utf8"));
+  json.permissions = { allow: ["Bash(git:*)"] };
+  json.env.MY_VAR = "keep";
+  fs.writeFileSync(file, JSON.stringify(json));
+  assert.equal((await manager.handlePush(push({}))).results.find((r) => r.agent === "claude-code")!.status, "reverted");
+  assert.ok(fs.existsSync(file), "unrelated content keeps the file");
+  const back = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(back.permissions, { allow: ["Bash(git:*)"] });
+  assert.equal(back.env.MY_VAR, "keep");
+  assert.equal(back.env.ANTHROPIC_BASE_URL, undefined);
+  assert.equal(back.env.ANTHROPIC_AUTH_TOKEN, undefined);
+  box.cleanup();
+});
+
+test("pi: reverting a file we created keeps user providers added after apply", async () => {
+  const box = sandbox();
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push({ pi: { model: "m1" } }, { models: ["m1"] }));
+  const file = piFile(box.dir);
+  const json = JSON.parse(fs.readFileSync(file, "utf8"));
+  json.providers.mine = { baseUrl: "http://mine/v1", models: [{ id: "x" }] };
+  fs.writeFileSync(file, JSON.stringify(json));
+  assert.equal((await manager.handlePush(push({}))).results.find((r) => r.agent === "pi")!.status, "reverted");
+  assert.ok(fs.existsSync(file), "the user provider keeps the file alive");
+  const back = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.ok(back.providers.mine);
+  assert.equal(back.providers[PI_PROVIDER], undefined);
+  box.cleanup();
+});
+
+test("pi: models.json advertises every pushed route id, not just catalog entries", async () => {
+  const box = sandbox();
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push(
+    { pi: { model: "default-model" } },
+    { models: ["route-b", "route-a"], catalog: { "route-a": { contextWindow: 1234 } } },
+  ));
+  const models = JSON.parse(fs.readFileSync(piFile(box.dir), "utf8")).providers[PI_PROVIDER].models;
+  const ids = models.map((m: { id: string }) => m.id);
+  assert.ok(ids.includes("route-a") && ids.includes("route-b"), "all route keys advertised");
+  assert.ok(ids.includes("default-model"), "the default model is advertised even off-routes");
+  assert.equal(models.find((m: { id: string }) => m.id === "route-a").contextWindow, 1234);
+  assert.equal(models.find((m: { id: string }) => m.id === "route-b").contextWindow, 262144, "no catalog entry → defaults");
+  box.cleanup();
+});
+
+test("codex: replacing managed assignment lines keeps their trailing comments", async () => {
+  const box = sandbox();
+  fs.mkdirSync(path.dirname(codexFile(box.dir)), { recursive: true });
+  fs.writeFileSync(codexFile(box.dir), 'model = "old" # pick carefully\nmodel_provider = "openai" # native\nnotify = ["/x"] # has # hash inside\n');
+  const manager = new ModelConfigManager();
+  await manager.handlePush(push({ "codex-cli": { model: "fast" } }));
+  const text = fs.readFileSync(codexFile(box.dir), "utf8");
+  assert.match(text, /^model = "fast" # pick carefully$/m);
+  assert.match(text, /^model_provider = "agent-bridge" # native$/m);
+  assert.ok(text.includes('# has # hash inside'), "hashes inside strings are not comments");
+  box.cleanup();
+});

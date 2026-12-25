@@ -1,10 +1,10 @@
 # Central model registry (docs/model-gateway-design.zh.md §4).
-# Install at the path named by MODEL_GATEWAY_REGISTRY (gateway) / MODEL_REGISTRY (Control Plane);
-# both read this one file. Keys are referenced as env:NAME or openbao:path#FIELD, never inlined.
+# Install at the path MODEL_REGISTRY points to; the gateway and the Control Plane read this one
+# file. Keys are referenced as env:NAME or openbao:path#FIELD, never inlined.
 version: 1
 
 defaults:
-  provider: tokensapi            # unknown model names forward to this provider under their own name
+  provider: relay-a              # unknown model names forward to this provider under their own name
   fallback: []                   # the ladder always ends at the requested model itself
   cooldown_ms: 30000
   max_cooldown_ms: 600000
@@ -13,29 +13,29 @@ defaults:
   max_body_bytes: 67108864
 
 providers:
-  tokensapi:
-    base_url: https://api.tokenserver.top
+  relay-a:
+    base_url: https://relay-a.example
     auth: bearer
-    key_ref: env:TOKENSAPI_KEY
+    key_ref: env:RELAY_A_KEY
     protocols: [anthropic, responses, chat]
-  modeldeck:
+  relay-b:
     base_url: http://127.0.0.1:4000
     auth: x-api-key
-    key_ref: env:MODELDECK_KEY
+    key_ref: env:RELAY_B_KEY
     protocols: [responses, chat]
 
 routes:
-  qwen4: [modeldeck/qwen4-35b-a3b, tokensapi/qwen4-35b-a3b]
-  claude-sonnet: [tokensapi/claude-sonnet-4-5-20250929]
+  fast-model: [relay-b/fast-x, relay-a/fast-x]   # tried in order; first failure-free wins
+  strong-model: [relay-a/strong-x]
 
-# Optional Pi model metadata the gateway advertises through /v1/models.
+# Optional: Pi model metadata (camelCase fields; anything else is ignored).
 catalog:
-  qwen4-35b-a3b: { reasoning: true, input: [text], context_window: 131072, max_tokens: 8192 }
-  claude-sonnet-4-5-20250929: { reasoning: true, input: [text, image], context_window: 200000, max_tokens: 8192 }
+  fast-x: { reasoning: true, input: [text], contextWindow: 131072, maxTokens: 8192 }
+  strong-x: { reasoning: true, input: [text, image], contextWindow: 200000, maxTokens: 8192 }
 
 # Which local agents get configured on each machine and with which default model.
 # Agents absent here are reverted to plain local use on machines that applied them before.
 agents:
-  codex-cli:  { model: qwen4 }
-  claude-code: { model: claude-sonnet }
-  pi:         { model: qwen4 }
+  codex-cli:   { model: fast-model }
+  claude-code: { model: strong-model }
+  pi:          { model: fast-model }

@@ -89,32 +89,42 @@ export async function applyClaude(desired: ClaudeDesired, previousAuthFields?: s
 }
 
 /** Restore managed keys to their baseline values (drop the ones we added); keep everything else. */
-export async function revertClaude(managedFields: string[], options: { createdManagedFile?: boolean } = {}): Promise<ModelConfigAgentResult> {
+export async function revertClaude(managedFields: string[], options: { baselineEmpty?: boolean } = {}): Promise<ModelConfigAgentResult> {
   const file = claudeSettingsPath();
   const current = (await readFileOrNull(file))?.toString("utf8") ?? null;
   if (current === null) return { agent: "claude-code", status: "unchanged", changed: false };
-  if (options.createdManagedFile) {
-    await fsp.rm(file, { force: true });
-    return { agent: "claude-code", status: "reverted", changed: true, files: [file] };
+  let baselineEnv: Record<string, unknown> = {};
+  if (!options.baselineEmpty) {
+    const backup = await readBackup(file);
+    if (backup === null) return failed("no baseline backup found; refusing to guess the original settings");
+    const originalRead = readSettings(backup.toString("utf8"));
+    if (typeof originalRead === "string") return failed(`baseline backup is unusable: ${originalRead}`);
+    baselineEnv = originalRead.env;
   }
-  const backup = await readBackup(file);
-  if (backup === null) return failed("no baseline backup found; refusing to guess the original settings");
-  const originalRead = readSettings(backup.toString("utf8"));
-  if (typeof originalRead === "string") return failed(`baseline backup is unusable: ${originalRead}`);
   const currentRead = readSettings(current);
   if (typeof currentRead === "string") return failed(currentRead);
 
+  // Strip/restore only the managed keys; everything the user added since stays.
   const env: Record<string, unknown> = { ...currentRead.env };
   for (const key of [...CLAUDE_MANAGED_KEYS, ...managedFields.filter((f) => f === AUTH_TOKEN || f === API_KEY)]) {
-    const had = Object.prototype.hasOwnProperty.call(originalRead.env, key);
-    if (had) env[key] = originalRead.env[key];
+    if (Object.prototype.hasOwnProperty.call(baselineEnv, key)) env[key] = baselineEnv[key];
     else delete env[key];
   }
-  if (Object.keys(env).length === 0 && !Object.prototype.hasOwnProperty.call(originalRead.json, "env")) delete currentRead.json.env;
+  if (Object.keys(env).length === 0) delete currentRead.json.env;
   else currentRead.json.env = env;
+  if (Object.keys(currentRead.json).length === 0) {
+    // Only our managed content was ever in this file; its baseline was absence.
+    await fsp.rm(file, { force: true });
+    return { agent: "claude-code", status: "reverted", changed: true, files: [file] };
+  }
   const next = serializeJson(currentRead.json);
   if (next === current) return { agent: "claude-code", status: "unchanged", changed: false, files: [file] };
   await atomicWrite(file, Buffer.from(next, "utf8"));
-  if ((await readFileOrNull(file))?.toString("utf8") !== next) return failed("read-back verification failed; file left as it was");
+  if ((await readFileOrNull(file))?.toString("utf8") !== next) {
+    // Same rule as apply: never leave a half-written file behind.
+    await atomicWrite(file, Buffer.from(current, "utf8"));
+    return failed("read-back verification failed; previous content restored");
+  }
   return { agent: "claude-code", status: "reverted", changed: true, files: [file] };
 }
+

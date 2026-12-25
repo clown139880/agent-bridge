@@ -331,13 +331,23 @@ export function watchRegistryFile(
   intervalMs = 1_000,
 ): RegistryWatcher {
   let current: { registry: ModelRegistry; revision: string } | undefined;
+  // While a file stays invalid the poll runs every second: report an error text only when it
+  // actually changes, and announce recovery once when the file becomes valid again (design §4.2).
+  let lastError = "";
   const check = (): void => {
     let next: { registry: ModelRegistry; revision: string };
     try {
       next = loadRegistryFromFile(path);
     } catch (error) {
-      handlers.onError(error);
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== lastError) handlers.onError(error);
+      lastError = message;
       return;
+    }
+    if (lastError !== "") {
+      lastError = "";
+      // Recovered with the kept-last-good registry still current: announce it once.
+      if (current && current.revision === next.revision) return handlers.onChange(next.registry, next.revision);
     }
     if (current && current.revision === next.revision) return;
     const first = !current;

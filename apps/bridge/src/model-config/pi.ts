@@ -95,28 +95,37 @@ export async function applyPi(desired: PiDesired): Promise<ModelConfigAgentResul
 }
 
 /** Restore providers.agent-bridge from the baseline (delete it when the baseline had none). */
-export async function revertPi(options: { createdManagedFile?: boolean } = {}): Promise<ModelConfigAgentResult> {
+export async function revertPi(options: { baselineEmpty?: boolean } = {}): Promise<ModelConfigAgentResult> {
   const file = piModelsPath();
   const current = (await readFileOrNull(file))?.toString("utf8") ?? null;
   if (current === null) return { agent: "pi", status: "unchanged", changed: false };
-  if (options.createdManagedFile) {
-    // We created this file; the baseline was “absent”, so reverting means deleting it.
-    await fsp_rm(file);
-    return { agent: "pi", status: "reverted", changed: true, files: [file] };
+  let baselineHasProvider = false;
+  if (!options.baselineEmpty) {
+    const backup = await readBackup(file);
+    if (backup === null) return failed("no baseline backup found; refusing to guess the original models.json");
+    const originalRead = readModelsFile(backup.toString("utf8"));
+    if (typeof originalRead === "string") return failed(`baseline backup is unusable: ${originalRead}`);
+    baselineHasProvider = Object.prototype.hasOwnProperty.call(originalRead.providers, PI_PROVIDER);
   }
-  const backup = await readBackup(file);
-  if (backup === null) return failed("no baseline backup found; refusing to guess the original models.json");
-  const originalRead = readModelsFile(backup.toString("utf8"));
-  if (typeof originalRead === "string") return failed(`baseline backup is unusable: ${originalRead}`);
   const currentRead = readModelsFile(current);
   if (typeof currentRead === "string") return failed(currentRead);
 
+  // Remove only our provider; providers the user added since stay untouched.
   const providers = { ...currentRead.providers };
-  if (Object.prototype.hasOwnProperty.call(originalRead.providers, PI_PROVIDER)) providers[PI_PROVIDER] = originalRead.providers[PI_PROVIDER];
-  else delete providers[PI_PROVIDER];
-  const next = serializeJson({ ...currentRead.json, providers });
+  if (!baselineHasProvider) delete providers[PI_PROVIDER];
+  const json = { ...currentRead.json };
+  if (Object.keys(providers).length === 0) delete json.providers;
+  else json.providers = providers;
+  if (Object.keys(json).length === 0) {
+    await fsp_rm(file);
+    return { agent: "pi", status: "reverted", changed: true, files: [file] };
+  }
+  const next = serializeJson(json);
   if (next === current) return { agent: "pi", status: "unchanged", changed: false, files: [file] };
   await atomicWrite(file, Buffer.from(next, "utf8"));
-  if ((await readFileOrNull(file))?.toString("utf8") !== next) return failed("read-back verification failed; file left as it was");
+  if ((await readFileOrNull(file))?.toString("utf8") !== next) {
+    await atomicWrite(file, Buffer.from(current, "utf8"));
+    return failed("read-back verification failed; previous content restored");
+  }
   return { agent: "pi", status: "reverted", changed: true, files: [file] };
 }

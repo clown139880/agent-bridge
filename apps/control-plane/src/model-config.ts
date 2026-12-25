@@ -146,6 +146,7 @@ export class ModelConfigService {
       gatewayUrl: this.gatewayUrl,
       gatewayKey,
       agents: desiredAgents(registry),
+      models: Object.keys(registry.routes).sort(),
     };
     const catalog = registry.catalog;
     if (catalog && Object.keys(catalog).length > 0) message.catalog = catalog;

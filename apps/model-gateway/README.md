@@ -31,8 +31,13 @@ only when that env file exists and sets `MODEL_REGISTRY=`.
 
 ## Load test
 
-`apps/model-gateway/scripts/load-test.ts` runs N concurrent SSE streams against a fake upstream:
+`apps/model-gateway/scripts/load-test.ts` starts a fake upstream plus the gateway as its own
+process, then runs SSE and non-streaming scenarios at each concurrency level given (default 100
+and 500). It reports TTFB/total percentiles plus the gateway's real RSS and event-loop p99 from
+`/health`, and exits non-zero when any request failed:
 
 ```
-node --conditions=source --import tsx apps/model-gateway/scripts/load-test.ts --concurrency 500
+node --conditions=source --import tsx apps/model-gateway/scripts/load-test.ts          # 100 + 500, sse + json
+node --conditions=source --import tsx apps/model-gateway/scripts/load-test.ts 20 100   # custom levels
+GAP_MS=50 EVENTS=8 node --conditions=source --import tsx apps/model-gateway/scripts/load-test.ts 500
 ```

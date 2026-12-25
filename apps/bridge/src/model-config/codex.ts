@@ -54,12 +54,29 @@ function topKeyRange(lines: string[]): [number, number] {
 }
 
 /** Set `key = "value"` inside [start,end); delete the line when value is undefined; insert at `insertAt` (top-level) when allowed. */
+/** Keep a trailing ` # comment` when replacing an assignment line (quotes respected). */
+function trailingComment(line: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "#") return ` ${line.slice(i)}`;
+  }
+  return "";
+}
+
 function setKey(lines: string[], start: number, end: number, key: string, value: string | undefined, insertAt?: number): string[] {
   const re = new RegExp(`^${key}\\s*=`);
   const index = lines.findIndex((line, i) => i >= start && i < end && re.test(line));
   if (value === undefined) return index === -1 ? lines : [...lines.slice(0, index), ...lines.slice(index + 1)];
   if (index === -1) return insertAt === undefined ? lines : [...lines.slice(0, insertAt), `${key} = ${q(value)}`, ...lines.slice(insertAt)];
-  return [...lines.slice(0, index), `${key} = ${q(value)}`, ...lines.slice(index + 1)];
+  const line = `${key} = ${q(value)}${trailingComment(lines[index]!)}`;
+  return [...lines.slice(0, index), line, ...lines.slice(index + 1)];
 }
 
 function managedTable(desired: CodexDesired): string[] {
@@ -228,23 +245,24 @@ export async function applyCodex(desired: CodexDesired): Promise<ModelConfigAgen
   return { agent: "codex-cli", status: "applied", changed: true, restartRequired: process.platform === "win32", files: backup ? [file, backup] : [file] };
 }
 
-export async function revertCodex(options: { createdManagedFile?: boolean } = {}): Promise<ModelConfigAgentResult> {
+export async function revertCodex(options: { baselineEmpty?: boolean } = {}): Promise<ModelConfigAgentResult> {
   const file = codexConfigPath();
   const current = (await readFileOrNull(file))?.toString("utf8") ?? null;
   if (current === null) return { agent: "codex-cli", status: "unchanged", changed: false };
-  if (options.createdManagedFile) {
-    // We created the file; the baseline was “absent”, so reverting means deleting it.
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(file, { force: true });
-    return { agent: "codex-cli", status: "reverted", changed: true, files: [file] };
+  let origin: Snapshot;
+  if (options.baselineEmpty) {
+    // The file did not exist when we first managed it: the baseline is “no managed keys at all”,
+    // but anything the user added since then must survive — so strip fields, do not delete wholesale.
+    origin = snapshot({});
+  } else {
+    const original = await readBackup(file);
+    if (original === null) return failed("no baseline backup found; refusing to guess the original config");
+    const originDoc = splitDoc(original.toString("utf8"));
+    const originLines = originDoc.body.length === 0 ? [] : originDoc.body.split(/\r\n|\n/);
+    const originParsed = parseToml(originDoc, originLines);
+    if (originParsed.error) return failed("the baseline backup is not valid TOML");
+    origin = snapshot(originParsed.parsed!);
   }
-  const original = await readBackup(file);
-  if (original === null) return failed("no baseline backup found; refusing to guess the original config");
-  const originDoc = splitDoc(original.toString("utf8"));
-  const originLines = originDoc.body.length === 0 ? [] : originDoc.body.split(/\r\n|\n/);
-  const originParsed = parseToml(originDoc, originLines);
-  if (originParsed.error) return failed("the baseline backup is not valid TOML");
-  const origin = snapshot(originParsed.parsed!);
   // Restore the original managed-key values (or drop keys the backup never had).
   const restorePlan: Plan = {
     model: origin.model,
@@ -256,6 +274,13 @@ export async function revertCodex(options: { createdManagedFile?: boolean } = {}
   const restored = editCodexText(current, restorePlan);
   if ("error" in restored) return failed(restored.error);
   if (restored.text === current) return { agent: "codex-cli", status: "unchanged", changed: false, files: [file] };
+  const leftover = parse(restored.text.replace(/\ufeff/, "").replace(/\r\n/g, "\n")) as Record<string, unknown>;
+  if (Object.keys(leftover).length === 0) {
+    // Nothing but managed settings was in here; the file's baseline was absence, so delete it.
+    const fsp = await import("node:fs/promises");
+    await fsp.rm(file, { force: true });
+    return { agent: "codex-cli", status: "reverted", changed: true, files: [file] };
+  }
   const problem = await writeVerified(file, restored.text, current);
   if (problem) return failed(problem);
   return { agent: "codex-cli", status: "reverted", changed: true, files: [file] };

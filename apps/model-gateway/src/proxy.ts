@@ -68,6 +68,8 @@ export interface ForwardDeps {
 interface UpstreamFailure {
   /** Discriminant helper: a failure is by definition not served. */
   served?: never;
+  /** The client went away while we waited on this upstream; never counts against it. */
+  clientCancelled?: boolean;
   retryable: boolean;
   status?: number;
   statusText?: string;
@@ -117,6 +119,7 @@ function attemptUpstream(
   clientRequest: http.IncomingMessage,
   clientResponse: http.ServerResponse,
   aborted: { value: boolean },
+  client: { gone: { value: boolean }; request?: http.ClientRequest },
   attempt: AttemptLog,
 ): Promise<{ served: true } | UpstreamFailure> {
   const { registry, protocol } = deps;
@@ -131,6 +134,7 @@ function attemptUpstream(
     const finish = (value: { served: true } | UpstreamFailure): void => {
       if (settled) return;
       settled = true;
+      if (client.request === request) client.request = undefined;
       attempt.ms = Date.now() - started;
       resolve(value);
     };
@@ -144,6 +148,11 @@ function attemptUpstream(
       agent: url.protocol === "https:" ? deps.httpsAgent : deps.httpAgent,
     }, (response) => {
       request.setTimeout(0); // the first-byte timer is done; stream idleness is tracked separately
+      if (client.gone.value) {
+        // The client vanished before we wrote the headers; nobody is waiting on this stream.
+        response.destroy();
+        return finish({ retryable: false, clientCancelled: true });
+      }
       const status = response.statusCode ?? 0;
       attempt.status = status;
       if (status >= 200 && status < 300) {
@@ -183,6 +192,7 @@ function attemptUpstream(
         };
         clientResponse.on("close", onClientClose);
         response.pipe(clientResponse);
+        if (client.request === request) client.request = undefined; // the serve path owns cancellation now
         finish({ served: true }); // served; the stream settles on its own
         return;
       }
@@ -218,24 +228,22 @@ function attemptUpstream(
       request.destroy(new Error(`first byte timeout after ${firstByteMs}ms`));
     });
     request.on("error", (error) => {
+      // A client abort is not the upstream's fault and must not cool it down or write a response.
+      if (client.gone.value) return finish({ retryable: false, clientCancelled: true });
       finish({
-        // A client abort is not the upstream's fault; a mid-stream error after headers was already served.
-        retryable: !aborted.value,
+        retryable: true,
         transportError: error.message,
         timedOut: /timeout/i.test(error.message),
       });
     });
-    const onAbort = (): void => {
-      aborted.value = true;
-      request.destroy(new Error("client aborted"));
-    };
-    clientRequest.once("aborted", onAbort);
     for (const [name, value] of Object.entries(forwardedRequestHeaders(clientRequest.headers, body.length))) request.setHeader(name, value);
     switch (provider.auth) {
       case "bearer": if (key) request.setHeader("authorization", `Bearer ${key}`); break;
       case "x-api-key": if (key) request.setHeader("x-api-key", key); break;
       case "none": break;
     }
+    client.request = request;
+    if (client.gone.value) request.destroy(new Error("client closed")); // vanished while we set up
     request.end(body);
   });
 }
@@ -291,9 +299,21 @@ export async function serveModelRequest(
   }
 
   const aborted = { value: false };
+  let servedFlag = false;
+  const client: { gone: { value: boolean }; request?: http.ClientRequest } = { gone: aborted, request: undefined };
+  // The client can vanish while we wait for upstream response headers (before the 2xx serve path
+  // installs its own close handler): destroy the in-flight upstream request and stop writing.
+  const onClientGone = (): void => {
+    if (servedFlag) return;
+    aborted.value = true;
+    client.request?.destroy(new Error("client closed"));
+  };
+  clientResponse.once("close", onClientGone);
+  clientRequest.once("aborted", onClientGone);
   let lastFailure: UpstreamFailure | undefined;
   let anyTimedOut = false;
   for (const candidate of attempts) {
+    if (aborted.value) break;
     const attempt: AttemptLog = { provider: candidate.provider, model: candidate.model };
     tries.push(attempt);
     const provider = registry.providers[candidate.provider];
@@ -307,11 +327,13 @@ export async function serveModelRequest(
         continue;
       }
     }
-    const result = await attemptUpstream(deps, candidate, key, clientRequest, clientResponse, aborted, attempt);
+    const result = await attemptUpstream(deps, candidate, key, clientRequest, clientResponse, aborted, client, attempt);
     if (result.served) {
+      servedFlag = true;
       deps.cooldowns.recordSuccess(candidate.key);
       return { served: true, servedProvider: candidate.provider, servedModel: candidate.model, finalStatus: attempt.status, clientAborted: aborted.value, tries };
     }
+    if (result.clientCancelled) return { served: false, clientAborted: true, tries };
     lastFailure = result;
     anyTimedOut ||= result.timedOut === true;
     if (result.retryable) {
@@ -321,7 +343,7 @@ export async function serveModelRequest(
     }
     // Non-retryable upstream answer: the client error is the answer, fallback would only hide it.
     attempt.error = "non_retryable";
-    if (!clientResponse.headersSent) replayUpstreamError(clientResponse, result, errorFallbackBody(deps));
+    if (!clientResponse.headersSent && !aborted.value) replayUpstreamError(clientResponse, result, errorFallbackBody(deps));
     return { served: false, finalStatus: result.status, clientAborted: aborted.value, tries };
   }
 
@@ -335,7 +357,7 @@ export async function serveModelRequest(
     lastFailure?.transportError ? "upstream unreachable" : "no upstream served this model",
     anyTimedOut,
   );
-  if (!clientResponse.headersSent) {
+  if (!clientResponse.headersSent && !aborted.value) {
     clientResponse.writeHead(synthesized.status, { "content-type": "application/json" });
     clientResponse.end(JSON.stringify(protocolErrorBody(deps.protocol, synthesized)));
   }

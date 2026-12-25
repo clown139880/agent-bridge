@@ -489,6 +489,8 @@ export interface ModelConfigPushMessage {
   gatewayKey: string;
   /** Only the agents that should be enabled; a previously managed agent missing here means “revert”. */
   agents: Partial<Record<ModelConfigAgent, ModelConfigAgentDesired>>;
+  /** Sorted registry route keys; Pi models.json must advertise every route, not only catalog entries. */
+  models?: string[];
   /** Optional Pi model metadata from registry.catalog; defaults apply when omitted. */
   catalog?: Record<string, { reasoning?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number }>;
 }

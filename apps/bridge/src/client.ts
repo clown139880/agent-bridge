@@ -386,7 +386,7 @@ export class BridgeClient {
               pi?.invalidateModelCatalog?.();
             })
             .catch((error) => this.send({ type: "model_config.result", revision: message.revision, at: Date.now(),
-              results: [{ agent: "codex-cli", status: "failed", error: error instanceof Error ? error.message : String(error) }] }));
+              results: (["codex-cli", "claude-code", "pi"] as const).map((agent) => ({ agent, status: "failed" as const, error: `model-config handler crashed: ${error instanceof Error ? error.message : String(error)}` })) }));
           break;
         case "action.create_session":
         case "action.submit_turn":
