@@ -88,7 +88,7 @@ export class ModelConfigManager {
     let result: ModelConfigAgentResult;
     let authFields: string[] | undefined;
     if (agent === "codex-cli") {
-      result = await applyCodex(env);
+      result = await applyCodex({ ...env, modelIds: [...(push.models ?? []), ...Object.keys(push.catalog ?? {})] });
     } else if (agent === "claude-code") {
       const outcome = await applyClaude(env, previous?.mode === "managed" ? previous.authFields : undefined);
       result = outcome.result;

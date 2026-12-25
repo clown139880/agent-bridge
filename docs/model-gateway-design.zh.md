@@ -293,7 +293,8 @@ Control Plane 行为：
 
 目标文件：`<CODEX_HOME>/config.toml`。需要做到：
 
-- 顶层：`model_provider = "agent-bridge"`，`model = "<desired.model>"`。
+- 顶层：`model_provider = "agent-bridge"`，`model = "<desired.model>"`，`model_catalog_json = "<state>/codex-model-catalog.json"`。
+- **兼容模型目录**（v1 必须）：Codex 内置目录把 GPT-6 等模型标为 `tool_mode = "code_mode_only"` 并带 `apply_patch_tool_type = "freeform"`，只生成自定义 `exec` 工具；TokenAPI 等第三方 Responses 适配层上的回退模型（如 DeepSeek）不能调用这种 custom tool，导致模型只能看到/调用 `wait` 而无法执行命令。因此 Bridge 自动生成 `~/.agent-bridge/model-config/codex-model-catalog.json`（0600），为 `desired.model` 和推送的全部 `models` 生成标准 function tools 的兼容条目（不含 `tool_mode`/`apply_patch_tool_type`，带通用 `base_instructions`），并把 `model_catalog_json` 指向它；实现时为静态模板，不依赖本机 Codex 内置目录。
 - 若配置有 `profile = "<name>"` 且 `profiles.<name>` 表存在，并带有 `model`（或 `model_provider`）覆盖，则同步更新 active profile 的 `model`（和存在的 `model_provider`），避免 profile 覆盖顶层设置；不存在就不添加。其他 profile 不动。
 - 确保 `[model_providers.agent-bridge]` 表为：
 
@@ -310,7 +311,7 @@ http_headers = { Authorization = "Bearer <gatewayKey>" }
   - 已存在 `[model_providers.agent-bridge]` 时替换/更新该表（保留表外注释）；不存在时追加到文件末尾。删除表中旧的多余管理字段（保持上述字段集合即可）。
   - **已实测** Codex 0.177.4 接受此 `http_headers = { Authorization = ... }` 写法，并把请求头带到上游（不用改动 `~/.codex/auth.json`）。实现后仍需用 mock 上游或 `codex exec` 做一次回归。
 - 编辑方式：保持注释和原格式（参考 `scripts/update-codex-model.py` 的语义校验思路）。建议新增根依赖 `smol-toml`（纯 JS）用于解析/语义比较，写入用按行定位顶层赋值和表段落的方式；每次修改后重新解析，确认无关字段语义未变。无法安全定位/格式不支持时返回 failed（附原因），不要用整文件重新序列化覆盖注释。处理 BOM 和 CRLF。
-- 还原：恢复备份中的 `model_provider`、`model`、active profile 的 `model`/`model_provider`（原来不存在则删除），并移除 `[model_providers.agent-bridge]` 表；保留备份中的其他配置及之后用户对无关项的修改。
+- 还原：恢复备份中的 `model_provider`、`model`、`model_catalog_json`、active profile 的 `model`/`model_provider`（原来不存在则删除），并移除 `[model_providers.agent-bridge]` 表和 Bridge 生成的兼容模型目录文件；保留备份中的其他配置及之后用户对无关项的修改。
 - **生效**：Codex CLI 新进程直接读取配置；Codex Desktop/共享 App Server 进程可能缓存旧配置，因此在 Windows/Desktop 场景结果置 `restartRequired: true`（不自动杀用户进程）。Bridge 管理的 app-server 可在其空闲时按自身重启策略重启（v1 可只返回标记，由操作者/后续部署重启）。
 
 ### 7.3 Claude（`claude-code`）

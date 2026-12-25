@@ -4,7 +4,7 @@
 import { parse } from "smol-toml";
 import type { ModelConfigAgentResult } from "@agent-bridge/protocol";
 import { atomicWrite, ensureBackup, readFileOrNull, readBackup } from "./fsx.js";
-import { codexConfigPath } from "./paths.js";
+import { codexCompatCatalogPath, codexConfigPath } from "./paths.js";
 
 export const CODEX_PROVIDER = "agent-bridge";
 
@@ -12,6 +12,8 @@ export interface CodexDesired {
   model: string;
   gatewayUrl: string;
   gatewayKey: string;
+  /** All routed model ids; advertised in the compatibility model catalog. */
+  modelIds?: string[];
 }
 
 const q = (value: string): string => JSON.stringify(value);
@@ -24,6 +26,8 @@ interface Plan {
   /** active-profile overrides */
   profileModel?: string;
   profileProvider?: string;
+  /** Compatibility model catalog path (managed top-level key). */
+  modelCatalogJson?: string;
   /** apply mode: sync model_provider only when the profile already carries it (never add). */
   profileProviderOnlyIfExists?: boolean;
 }
@@ -97,6 +101,7 @@ interface Snapshot {
   profile?: string;
   profileModel?: string;
   profileModelProvider?: string;
+  modelCatalogJson?: string;
   hasTable: boolean;
   rest: string;
 }
@@ -109,6 +114,8 @@ function snapshot(parsed: Record<string, unknown>): Snapshot {
   delete rest.model;
   if (typeof rest.model_provider === "string") snap.modelProvider = rest.model_provider;
   delete rest.model_provider;
+  if (typeof rest.model_catalog_json === "string") snap.modelCatalogJson = rest.model_catalog_json;
+  delete rest.model_catalog_json;
   const providers = rest.model_providers;
   if (providers && typeof providers === "object" && !Array.isArray(providers)) {
     const copy = { ...(providers as Record<string, unknown>) };
@@ -162,6 +169,8 @@ export function editCodexText(current: string | null, plan: Plan | null): CodexE
   let lines = original;
   lines = setKey(lines, ...topKeyRange(lines), "model", p.model, topKeyRange(lines)[1]);
   lines = setKey(lines, ...topKeyRange(lines), "model_provider", p.modelProvider, topKeyRange(lines)[1]);
+  if (!remove) lines = setKey(lines, ...topKeyRange(lines), "model_catalog_json", p.modelCatalogJson, topKeyRange(lines)[1]);
+  else lines = setKey(lines, ...topKeyRange(lines), "model_catalog_json", p.modelCatalogJson, p.modelCatalogJson !== undefined ? topKeyRange(lines)[1] : undefined);
   const profileName = before.profile;
   if (profileName) {
     const profile = sectionRange(lines, `profiles.${profileName}`);
@@ -207,6 +216,9 @@ export function editCodexText(current: string | null, plan: Plan | null): CodexE
     if (p.table && (after.model !== p.model || after.modelProvider !== CODEX_PROVIDER || !after.hasTable)) {
       return { error: "managed fields did not reach the expected state" };
     }
+    if (p.modelCatalogJson !== undefined && after.modelCatalogJson !== p.modelCatalogJson) {
+      return { error: "model_catalog_json did not reach the expected state" };
+    }
     if (remove && after.hasTable) return { error: "managed provider table could not be removed" };
   } catch {
     return { error: "refusing to write: the managed result is not valid TOML" };
@@ -216,6 +228,56 @@ export function editCodexText(current: string | null, plan: Plan | null): CodexE
 
 function failed(error: string): ModelConfigAgentResult {
   return { agent: "codex-cli", status: "failed", error };
+}
+
+/** Build a Codex model catalog that exposes standard function tools. Codex's built-in catalog marks
+ *  its models `tool_mode: code_mode_only` (freeform JS exec); non-OpenAI fallback models behind a
+ *  third-party Responses adapter cannot call that custom tool, so managed Codex models use this
+ *  compatibility catalog. */
+export function codexCatalogJson(desired: Pick<CodexDesired, "model" | "modelIds">): string {
+  const ids = [...new Set([desired.model, ...(desired.modelIds ?? [])].filter((id) => typeof id === "string" && id.length > 0))];
+  const models = ids.map((slug, index) => ({
+    slug,
+    display_name: slug,
+    description: "Model routed through Agent Bridge",
+    default_reasoning_level: "medium",
+    supported_reasoning_levels: [
+      { effort: "low", description: "Fast responses with lighter reasoning" },
+      { effort: "medium", description: "Balances speed and reasoning depth for everyday work" },
+      { effort: "high", description: "Greater reasoning depth for complex problems" },
+      { effort: "max", description: "Maximum reasoning depth for the hardest problems" },
+    ],
+    shell_type: "unified_exec",
+    visibility: "list",
+    supported_in_api: true,
+    priority: index,
+    additional_speed_tiers: ["fast"],
+    service_tiers: [{ id: "priority", name: "Fast", description: "Priority service tier" }],
+    availability_nux: null,
+    include_skills_usage_instructions: true,
+    include_plugin_usage_instructions: true,
+    include_apps_usage_instructions: true,
+    default_reasoning_summary: "none",
+    support_verbosity: true,
+    default_verbosity: "low",
+    web_search_tool_type: "text_and_image",
+    truncation_policy: { mode: "tokens", limit: 10000 },
+    supports_image_detail_original: true,
+    context_window: 272000,
+    max_context_window: 272000,
+    comp_hash: "agent-bridge",
+    effective_context_window_percent: 95,
+    experimental_supported_tools: [],
+    input_modalities: ["text", "image"],
+    supports_search_tool: true,
+    supports_experimental_context: false,
+    use_responses_lite: false,
+    supports_reasoning_effort_updates: false,
+    node_repl_auto_review_required: false,
+    node_repl_disabled: false,
+    base_instructions: "You are Codex, a coding agent. Use the available function tools to inspect and modify the workspace.",
+  }));
+  return `${JSON.stringify({ models }, null, 2)}\n`;
 }
 
 async function writeVerified(file: string, text: string, fallback: string | null): Promise<string | null> {
@@ -229,20 +291,31 @@ async function writeVerified(file: string, text: string, fallback: string | null
 export async function applyCodex(desired: CodexDesired): Promise<ModelConfigAgentResult> {
   const file = codexConfigPath();
   const current = (await readFileOrNull(file))?.toString("utf8") ?? null;
+  const catalogFile = codexCompatCatalogPath();
+  const catalogText = codexCatalogJson(desired);
   const plan: Plan = {
     model: desired.model,
     modelProvider: CODEX_PROVIDER,
     table: managedTable(desired),
     profileModel: desired.model,
     profileProviderOnlyIfExists: true,
+    modelCatalogJson: catalogFile,
   };
   const result = editCodexText(current, plan);
   if ("error" in result) return failed(result.error);
-  if (current !== null && result.text === current) return { agent: "codex-cli", status: "unchanged", changed: false, files: [file] };
+  const oldCatalog = (await readFileOrNull(catalogFile))?.toString("utf8") ?? null;
+  if (current !== null && result.text === current && oldCatalog === catalogText) {
+    return { agent: "codex-cli", status: "unchanged", changed: false, files: [file] };
+  }
+  await atomicWrite(catalogFile, Buffer.from(catalogText, "utf8"), { mode: 0o600 });
+  if ((await readFileOrNull(catalogFile))?.toString("utf8") !== catalogText) {
+    return failed("model catalog read-back verification failed; previous content restored");
+  }
   const backup = await ensureBackup(file);
   const problem = await writeVerified(file, result.text, current);
   if (problem) return failed(problem);
-  return { agent: "codex-cli", status: "applied", changed: true, restartRequired: process.platform === "win32", files: backup ? [file, backup] : [file] };
+  const files = backup ? [file, catalogFile, backup] : [file, catalogFile];
+  return { agent: "codex-cli", status: "applied", changed: true, restartRequired: process.platform === "win32", files };
 }
 
 export async function revertCodex(options: { baselineEmpty?: boolean } = {}): Promise<ModelConfigAgentResult> {
@@ -270,18 +343,27 @@ export async function revertCodex(options: { baselineEmpty?: boolean } = {}): Pr
     table: null,
     profileModel: origin.profileModel,
     profileProvider: origin.profileModelProvider,
+    modelCatalogJson: origin.modelCatalogJson,
   };
   const restored = editCodexText(current, restorePlan);
   if ("error" in restored) return failed(restored.error);
-  if (restored.text === current) return { agent: "codex-cli", status: "unchanged", changed: false, files: [file] };
+  const fsp = await import("node:fs/promises");
+  const cleanupCatalog = async (): Promise<void> => {
+    if (origin.modelCatalogJson !== codexCompatCatalogPath()) await fsp.rm(codexCompatCatalogPath(), { force: true }).catch(() => undefined);
+  };
+  if (restored.text === current) {
+    await cleanupCatalog();
+    return { agent: "codex-cli", status: "unchanged", changed: false, files: [file] };
+  }
   const leftover = parse(restored.text.replace(/\ufeff/, "").replace(/\r\n/g, "\n")) as Record<string, unknown>;
   if (Object.keys(leftover).length === 0) {
     // Nothing but managed settings was in here; the file's baseline was absence, so delete it.
-    const fsp = await import("node:fs/promises");
     await fsp.rm(file, { force: true });
+    await cleanupCatalog();
     return { agent: "codex-cli", status: "reverted", changed: true, files: [file] };
   }
   const problem = await writeVerified(file, restored.text, current);
   if (problem) return failed(problem);
+  await cleanupCatalog();
   return { agent: "codex-cli", status: "reverted", changed: true, files: [file] };
 }

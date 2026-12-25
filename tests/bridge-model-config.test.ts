@@ -110,6 +110,37 @@ test("codex: invalid TOML fails without touching the file", async () => {
   box.cleanup();
 });
 
+
+test("codex: compat model catalog lists pushed routes, uses standard function tools, and restores baseline catalog path", async () => {
+  const box = sandbox();
+  fs.mkdirSync(path.dirname(codexFile(box.dir)), { recursive: true });
+  fs.writeFileSync(codexFile(box.dir), 'model = "mine"\nmodel_provider = "openai"\nmodel_catalog_json = "/custom/user-catalog.json"\n');
+  const manager = new ModelConfigManager();
+  const result = await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: ["fast", "backup"], catalog: { backup: { id: "backup", contextWindow: 100000 } } }));
+  assert.equal(result.results.find((r) => r.agent === "codex-cli")!.status, "applied");
+  const catalogFile = path.join(box.dir, "state", "codex-model-catalog.json");
+  assert.equal(fs.statSync(catalogFile).mode & 0o777, 0o600, "catalog is private like other managed files");
+  const catalog = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
+  assert.deepEqual(catalog.models.map((m: any) => m.slug).sort(), ["backup", "fast"]);
+  for (const model of catalog.models) {
+    assert.equal("tool_mode" in model, false, "no code-mode-only tool restriction");
+    assert.equal("apply_patch_tool_type" in model, false, "no freeform grammar patch tool");
+    assert.equal(typeof model.base_instructions, "string");
+  }
+  const text = fs.readFileSync(codexFile(box.dir), "utf8");
+  assert.match(text, new RegExp(`^model_catalog_json = ${JSON.stringify(catalogFile).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+  const again = await manager.handlePush(push({ "codex-cli": { model: "fast" } }, { models: ["fast", "backup"], catalog: { backup: { id: "backup", contextWindow: 100000 } } }));
+  assert.equal(again.results.find((r) => r.agent === "codex-cli")!.status, "unchanged");
+  const reverted = await manager.handlePush(push({}));
+  assert.equal(reverted.results.find((r) => r.agent === "codex-cli")!.status, "reverted");
+  const back = fs.readFileSync(codexFile(box.dir), "utf8");
+  assert.ok(back.includes('model = "mine"'));
+  assert.ok(back.includes('model_provider = "openai"'));
+  assert.ok(back.includes('model_catalog_json = "/custom/user-catalog.json"'));
+  assert.equal(fs.existsSync(catalogFile), false, "managed catalog removed on revert");
+  box.cleanup();
+});
+
 test("claude: reuses the existing auth field and leaves everything else alone", async () => {
   const box = sandbox();
   fs.mkdirSync(path.dirname(claudeFile(box.dir)), { recursive: true });

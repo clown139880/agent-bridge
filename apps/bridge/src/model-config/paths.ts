@@ -21,6 +21,11 @@ export function modelConfigDir(): string {
   return process.env.AGENT_BRIDGE_MODEL_CONFIG_DIR || path.join(os.homedir(), ".agent-bridge", "model-config");
 }
 
+/** Generated Codex model catalog for gateway-managed models (standard function tools, no code-mode-only). */
+export function codexCompatCatalogPath(): string {
+  return path.join(modelConfigDir(), "codex-model-catalog.json");
+}
+
 export function statePath(): string {
   return path.join(modelConfigDir(), "state.json");
 }
