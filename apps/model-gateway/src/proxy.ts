@@ -304,7 +304,9 @@ export async function serveModelRequest(
   // The client can vanish while we wait for upstream response headers (before the 2xx serve path
   // installs its own close handler): destroy the in-flight upstream request and stop writing.
   const onClientGone = (): void => {
-    if (servedFlag) return;
+    // A fast small response can finish and close before the await chain records servedFlag:
+    // a response whose writes all completed is a normal end, not a cancellation.
+    if (servedFlag || clientResponse.writableEnded || clientResponse.writableFinished) return;
     aborted.value = true;
     client.request?.destroy(new Error("client closed"));
   };

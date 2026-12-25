@@ -497,3 +497,30 @@ test("a client that vanishes during a retryable error body does not cool the can
   assert.equal((await gateway.request("/health")).status, 200);
   await gateway.close();
 });
+
+test("a normally completed request is not logged as client-aborted", async () => {
+  const entries: Array<Record<string, unknown>> = [];
+  const { registry } = parseRegistry(registryYaml());
+  const server = createGatewayServer({
+    registry: () => registry,
+    key: literalKey(GATEWAY_KEY),
+    keys: UPSTREAM_KEYS,
+    log: { info: (obj) => entries.push(obj as Record<string, unknown>), warn() {}, error() {} } as never,
+    version: "test",
+    cooldowns: new Cooldowns(),
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const post = async (model: string, stream: boolean): Promise<Response> =>
+    await fetch(`${base}/v1/responses`, { method: "POST", headers: { authorization: `Bearer ${GATEWAY_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ model, stream }) });
+  slots.a = jsonResponder(200, { id: "done" });
+  assert.equal((await post("simple", false)).status, 200);
+  slots.a = sseResponder(["event: delta\ndata: {}\n\n", "event: response.completed\ndata: {}\n\n"]);
+  assert.equal((await post("simple", true)).status, 200);
+  await new Promise((resolve) => setTimeout(resolve, 150)); // let stream close events land
+  const served = entries.filter((entry) => entry.servedProvider === "relay-a");
+  assert.equal(served.length, 2, "both requests were served");
+  for (const entry of served) assert.equal(entry.clientAborted, false, `completed ${entry.stream ? "sse" : "json"} 200 must not report clientAborted`);
+  server.close();
+  server.closeAllConnections();
+});
