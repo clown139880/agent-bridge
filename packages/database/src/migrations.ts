@@ -512,6 +512,35 @@ export function migrateDatabase(db: DatabaseSync): void {
       db.exec("COMMIT");
     } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
   }
+
+  // Session-level model gateway observability (docs/model-gateway-design.zh.md §5.7/§5.8):
+  // metadata-only request rows tailed from the gateway's JSONL log, the log file cursor, and the
+  // asynchronous TokensAPI usage backfill state. Not a session event stream: no view/stream rows.
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version=21").get()) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        CREATE TABLE model_requests (
+          request_id TEXT PRIMARY KEY, session_id TEXT, native_session_id TEXT, attribution_source TEXT,
+          endpoint TEXT, requested_model TEXT, served_provider TEXT, served_model TEXT,
+          final_status INTEGER, client_aborted INTEGER NOT NULL DEFAULT 0, stream INTEGER NOT NULL DEFAULT 0,
+          started_at INTEGER, finished_at INTEGER, total_ms INTEGER,
+          attempts_json TEXT NOT NULL DEFAULT '[]', usage_json TEXT,
+          usage_status TEXT NOT NULL DEFAULT 'pending', usage_attempts INTEGER NOT NULL DEFAULT 0,
+          usage_fetched_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX model_requests_session_started_idx ON model_requests(session_id, started_at);
+        CREATE INDEX model_requests_usage_pending_idx ON model_requests(usage_status, updated_at);
+        CREATE INDEX model_requests_native_unmapped_idx ON model_requests(native_session_id)
+          WHERE session_id IS NULL AND native_session_id IS NOT NULL;
+        CREATE TABLE model_request_log_cursor (
+          path TEXT PRIMARY KEY, inode TEXT, offset INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+      `);
+      db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES (21,?)").run(Date.now());
+      db.exec("COMMIT");
+    } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+  }
 }
 
 /**

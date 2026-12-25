@@ -2,6 +2,10 @@
  * Upstream forwarding with the fallback ladder (docs/model-gateway-design.zh.md §5.3/§5.4).
  * The gateway never buffers or rewrites responses: once an upstream answers 2xx its status,
  * end-to-end headers and raw bytes go straight to the client (pipe with backpressure).
+ *
+ * Fallback and cooldown happen only for retryable HTTP error responses from the upstream
+ * (received before anything was written to the client). Transport failures, DNS errors and
+ * timeouts answer a synthesized 502/504 and never try another model or cool one down.
  */
 import http from "node:http";
 import https from "node:https";
@@ -10,8 +14,9 @@ import type { Cooldowns } from "./cooldown.js";
 import { isRetryableStatus, retryAfterMs } from "./retry.js";
 import { upstreamUnavailable, type GatewayError } from "./errors.js";
 import type { UpstreamKeys } from "./upstream-keys.js";
+import type { ModelAttemptRecord } from "./request-log.js";
 
-/** Never forwarded from the client: hop-by-hop, credentials, and framing the gateway recomputes. */
+/** Never forwarded from the client: hop-by-hop, credentials, framing, and internal attribution headers. */
 const CLIENT_HEADER_DENY = new Set([
   "authorization", "proxy-authorization", "x-api-key", "host", "content-length",
   "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer",
@@ -32,14 +37,12 @@ export const PROTOCOL_PATHS: Record<RegistryProtocol, string> = {
   chat: "/v1/chat/completions",
 };
 
-export interface AttemptLog {
-  provider: string;
-  model: string;
-  status?: number;
-  ms?: number;
+export type AttemptLog = ModelAttemptRecord;
+
+/** How the response actually ended after a 2xx stream was handed to the client. */
+export interface StreamSettlement {
+  clientAborted: boolean;
   error?: string;
-  skipped?: "protocol" | "cooldown";
-  cooldownMs?: number;
 }
 
 export interface ForwardOutcome {
@@ -49,6 +52,8 @@ export interface ForwardOutcome {
   finalStatus?: number;
   clientAborted?: boolean;
   tries: AttemptLog[];
+  /** Present when a 2xx response is piping to the client; resolves once the client response settled. */
+  settlement?: Promise<StreamSettlement>;
 }
 
 export interface ForwardDeps {
@@ -91,7 +96,7 @@ function forwardedRequestHeaders(clientHeaders: http.IncomingHttpHeaders, bodyLe
   for (const [name, value] of Object.entries(clientHeaders)) {
     if (value === undefined) continue;
     const lower = name.toLowerCase();
-    if (CLIENT_HEADER_DENY.has(lower) || lower.startsWith("proxy-")) continue;
+    if (CLIENT_HEADER_DENY.has(lower) || lower.startsWith("proxy-") || lower.startsWith("x-agent-bridge-")) continue;
     headers[lower] = Array.isArray(value) ? value.join(", ") : value;
   }
   headers["content-length"] = String(bodyLength);
@@ -108,6 +113,18 @@ function endToEndResponseHeaders(headers: http.IncomingHttpHeaders): Record<stri
   return out;
 }
 
+/** The TokensAPI request id header (case-insensitive in Node), if the upstream sent one. */
+function tokensApiRequestId(headers: http.IncomingHttpHeaders): string | undefined {
+  const value = headers["x-oneapi-request-id"];
+  if (Array.isArray(value)) {
+    for (const item of value) { const trimmed = item.trim(); if (trimmed) return trimmed; }
+    return undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
 /**
  * One upstream attempt. Resolves `{ served: true }` once 2xx response headers were written to the client
  * (the stream then runs on its own), or a failure record for a non-2xx / transport error.
@@ -121,7 +138,7 @@ function attemptUpstream(
   aborted: { value: boolean },
   client: { gone: { value: boolean }; request?: http.ClientRequest },
   attempt: AttemptLog,
-): Promise<{ served: true } | UpstreamFailure> {
+): Promise<{ served: true; settlement: Promise<StreamSettlement> } | UpstreamFailure> {
   const { registry, protocol } = deps;
   const provider = registry.providers[candidate.provider];
   const body = Buffer.from(JSON.stringify({ ...deps.body, model: candidate.model }), "utf8");
@@ -129,9 +146,9 @@ function attemptUpstream(
   const transport = url.protocol === "https:" ? https : http;
   const firstByteMs = registry.defaults.first_byte_timeout_ms;
   const idleMs = registry.defaults.idle_timeout_ms;
-  return new Promise<{ served: true } | UpstreamFailure>((resolve) => {
+  return new Promise<{ served: true; settlement: Promise<StreamSettlement> } | UpstreamFailure>((resolve) => {
     let settled = false;
-    const finish = (value: { served: true } | UpstreamFailure): void => {
+    const finish = (value: { served: true; settlement: Promise<StreamSettlement> } | UpstreamFailure): void => {
       if (settled) return;
       settled = true;
       if (client.request === request) client.request = undefined;
@@ -148,6 +165,8 @@ function attemptUpstream(
       agent: url.protocol === "https:" ? deps.httpsAgent : deps.httpAgent,
     }, (response) => {
       request.setTimeout(0); // the first-byte timer is done; stream idleness is tracked separately
+      const oneapiId = tokensApiRequestId(response.headers);
+      if (oneapiId) attempt.tokensApiRequestId = oneapiId;
       if (client.gone.value) {
         // The client vanished before we wrote the headers; nobody is waiting on this stream.
         response.destroy();
@@ -158,42 +177,55 @@ function attemptUpstream(
       if (status >= 200 && status < 300) {
         clientResponse.writeHead(status, endToEndResponseHeaders(response.headers));
         let idleTimer: NodeJS.Timeout | undefined;
+        let streamSettled = false;
+        let resolveSettlement!: (value: StreamSettlement) => void;
+        const settlement = new Promise<StreamSettlement>((resolveDone) => { resolveSettlement = resolveDone; });
+        const settleStream = (value: StreamSettlement): void => {
+          if (streamSettled) return;
+          streamSettled = true;
+          clearTimeout(idleTimer);
+          resolveSettlement(value);
+        };
         const armIdle = (): void => {
           clearTimeout(idleTimer);
           idleTimer = setTimeout(() => {
             attempt.error = "stream_idle_timeout";
             deps.log.warn({ attempt, served: true }, "model gateway stream idle timeout");
+            // Settle before destroying: the close listener below must not label this a client abort.
+            settleStream({ clientAborted: false, error: "stream_idle_timeout" });
             response.destroy();
             clientResponse.destroy();
           }, idleMs);
           idleTimer.unref();
         };
-        const stopIdle = (): void => {
-          clearTimeout(idleTimer);
-          idleTimer = undefined;
-        };
         armIdle();
         response.on("data", armIdle);
         response.on("end", () => {
-          stopIdle();
-          clientResponse.off("close", onClientClose);
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
         });
         response.on("error", (error) => {
-          stopIdle();
+          clearTimeout(idleTimer);
           attempt.error = `stream_error: ${error.message}`;
+          settleStream({ clientAborted: false, error: attempt.error });
           clientResponse.destroy();
         });
+        clientResponse.once("finish", () => settleStream({ clientAborted: false }));
         const onClientClose = (): void => {
-          stopIdle();
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
           if (!clientResponse.writableEnded) {
             aborted.value = true;
             response.destroy();
+            settleStream({ clientAborted: true, ...(attempt.error ? { error: attempt.error } : {}) });
+          } else {
+            settleStream({ clientAborted: false });
           }
         };
-        clientResponse.on("close", onClientClose);
+        clientResponse.once("close", onClientClose);
         response.pipe(clientResponse);
         if (client.request === request) client.request = undefined; // the serve path owns cancellation now
-        finish({ served: true }); // served; the stream settles on its own
+        finish({ served: true, settlement }); // served; the stream settles on its own
         return;
       }
       const chunks: Buffer[] = [];
@@ -211,7 +243,8 @@ function attemptUpstream(
       const collect = (): void => {
         const errorBody = Buffer.concat(chunks);
         finish({
-          retryable: truncated ? true : isRetryableStatus(status, errorBody.toString("utf8")),
+          // Retryable by HTTP status alone; the response body is never inspected for keywords.
+          retryable: isRetryableStatus(status),
           status,
           statusText: response.statusMessage ?? "",
           headers: response.headers,
@@ -222,7 +255,7 @@ function attemptUpstream(
       };
       if (truncated) collect();
       else response.on("end", collect);
-      response.on("error", () => finish({ retryable: true, status, transportError: "upstream error body unreadable" }));
+      response.on("error", () => finish({ retryable: isRetryableStatus(status), status, transportError: "upstream error body unreadable" }));
     });
     request.setTimeout(firstByteMs, () => {
       request.destroy(new Error(`first byte timeout after ${firstByteMs}ms`));
@@ -230,11 +263,10 @@ function attemptUpstream(
     request.on("error", (error) => {
       // A client abort is not the upstream's fault and must not cool it down or write a response.
       if (client.gone.value) return finish({ retryable: false, clientCancelled: true });
-      finish({
-        retryable: true,
-        transportError: error.message,
-        timedOut: /timeout/i.test(error.message),
-      });
+      const timedOut = /timeout/i.test(error.message);
+      // No upstream response headers arrived: a transport failure, never a model fallback.
+      if (!attempt.status) attempt.error = timedOut ? "timeout" : error.message;
+      finish({ retryable: false, transportError: error.message, timedOut });
     });
     for (const [name, value] of Object.entries(forwardedRequestHeaders(clientRequest.headers, body.length))) request.setHeader(name, value);
     switch (provider.auth) {
@@ -288,14 +320,26 @@ export async function serveModelRequest(
     usable.push(candidate);
   }
   if (!usable.length) {
-    return { served: false, finalStatus: 404, tries };
+    return { served: false, finalStatus: 404, clientAborted: false, tries };
   }
   const now = Date.now();
-  const blocked = usable.filter((candidate) => deps.cooldowns.blocked(candidate.key, now) > 0);
+  const cooling = new Map<RegistryCandidate, { remainingMs: number; triggerRequestId?: string }>();
+  for (const candidate of usable) {
+    const info = deps.cooldowns.info(candidate.key, now);
+    if (info) cooling.set(candidate, info);
+  }
   // All cooling: fail open and walk the full chain, so a total outage still tries the real upstreams.
-  const attempts = blocked.length === usable.length ? usable : usable.filter((candidate) => deps.cooldowns.blocked(candidate.key, now) === 0);
-  for (const candidate of blocked) {
-    if (!attempts.includes(candidate)) tries.push({ provider: candidate.provider, model: candidate.model, skipped: "cooldown" });
+  const allCooling = cooling.size === usable.length;
+  const attempts = allCooling ? usable : usable.filter((candidate) => !cooling.has(candidate));
+  for (const candidate of usable) {
+    if (attempts.includes(candidate)) continue;
+    const info = cooling.get(candidate);
+    tries.push({
+      provider: candidate.provider,
+      model: candidate.model,
+      skipped: "cooldown",
+      ...(info?.triggerRequestId ? { cooldownTriggerRequestId: info.triggerRequestId } : {}),
+    });
   }
 
   const aborted = { value: false };
@@ -313,7 +357,6 @@ export async function serveModelRequest(
   clientResponse.once("close", onClientGone);
   clientRequest.once("aborted", onClientGone);
   let lastFailure: UpstreamFailure | undefined;
-  let anyTimedOut = false;
   for (const candidate of attempts) {
     if (aborted.value) break;
     const attempt: AttemptLog = { provider: candidate.provider, model: candidate.model };
@@ -333,16 +376,27 @@ export async function serveModelRequest(
     if (result.served) {
       servedFlag = true;
       deps.cooldowns.recordSuccess(candidate.key);
-      return { served: true, servedProvider: candidate.provider, servedModel: candidate.model, finalStatus: attempt.status, clientAborted: aborted.value, tries };
+      return { served: true, servedProvider: candidate.provider, servedModel: candidate.model,
+        finalStatus: attempt.status, clientAborted: aborted.value, tries, settlement: result.settlement };
     }
     if (result.clientCancelled) return { served: false, clientAborted: true, tries };
     lastFailure = result;
-    anyTimedOut ||= result.timedOut === true;
+    if (result.status === undefined && result.transportError !== undefined) {
+      // Transport failure (network, DNS, TLS, timeout): no fallback and no cooldown, synthesized 502/504.
+      if (aborted.value) return { served: false, clientAborted: true, tries };
+      const synthesized = upstreamUnavailable("upstream unreachable", result.timedOut === true);
+      if (!clientResponse.headersSent && !aborted.value) {
+        clientResponse.writeHead(synthesized.status, { "content-type": "application/json" });
+        clientResponse.end(JSON.stringify(protocolErrorBody(deps.protocol, synthesized)));
+      }
+      return { served: false, finalStatus: synthesized.status, clientAborted: aborted.value, tries };
+    }
     if (result.retryable) {
       // The client can vanish while we collect the error body; that is not the upstream's failure.
       if (aborted.value) return { served: false, clientAborted: true, tries };
       attempt.cooldownMs = deps.cooldowns.recordFailure(candidate.key, Date.now(),
-        { cooldownMs: registry.defaults.cooldown_ms, maxCooldownMs: registry.defaults.max_cooldown_ms }, result.retryAfterMs);
+        { cooldownMs: registry.defaults.cooldown_ms, maxCooldownMs: registry.defaults.max_cooldown_ms },
+        result.retryAfterMs, attempt.tokensApiRequestId);
       continue;
     }
     // Non-retryable upstream answer: the client error is the answer, fallback would only hide it.
@@ -355,17 +409,17 @@ export async function serveModelRequest(
   if (lastFailure && !lastFailure.transportError && !lastFailure.bodyTruncated && lastFailure.body) {
     // The last candidate's real error is the most useful answer; replay it verbatim.
     if (!clientResponse.headersSent) replayUpstreamError(clientResponse, lastFailure, errorFallbackBody(deps));
-    return { served: false, finalStatus: lastFailure.status, tries };
+    return { served: false, finalStatus: lastFailure.status, clientAborted: false, tries };
   }
   const synthesized = upstreamUnavailable(
     lastFailure?.transportError ? "upstream unreachable" : "no upstream served this model",
-    anyTimedOut,
+    false,
   );
   if (!clientResponse.headersSent && !aborted.value) {
     clientResponse.writeHead(synthesized.status, { "content-type": "application/json" });
     clientResponse.end(JSON.stringify(protocolErrorBody(deps.protocol, synthesized)));
   }
-  return { served: false, finalStatus: synthesized.status, tries };
+  return { served: false, finalStatus: synthesized.status, clientAborted: aborted.value, tries };
 }
 
 function protocolErrorBody(protocol: RegistryProtocol, error: GatewayError): unknown {

@@ -9,6 +9,7 @@ import { MessageText } from "./markdown";
 import { AgentIcon, machineStyle, Origin } from "./identity";
 import { TOOL_TYPES } from "@agent-bridge/transcript";
 import { TurnView, DETAIL_MODES, type DetailMode } from "./turn-view";
+import { ModelUsagePanel } from "./model-usage";
 import { isLive, pendingId, segment, type Pending, type Session, type SessionEvent, type Snapshot } from "./api/types";
 import { canCompose, ControlState, unreadCount, type Route, type ViewState } from "./state";
 import "./styles.css";
@@ -840,6 +841,7 @@ function Detail({ control, state, id, banners }: { control: ControlState; state:
       </>} />
     {banners}
     {session?.error && <p className="error">{session.error.error.message}</p>}
+    {session && <ModelUsagePanel control={control} sessionId={id} />}
     <div className="transcript" ref={transcript}>
       {state.historyMore && <button className="load-more" disabled={state.moreLoading} onClick={() => {
         anchor.current = { top: window.scrollY, height: transcript.current?.scrollHeight ?? 0 }; void control.moreHistory();

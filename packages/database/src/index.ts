@@ -9,6 +9,7 @@ export * from "./events.js";
 export * from "./stream.js";
 export { VIEW_BUDGET, ViewError } from "./view.js";
 export * from "./memory.js";
+export * from "./model-requests.js";
 
 export interface MachineRecord {
   id: string;

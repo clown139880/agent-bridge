@@ -1,0 +1,512 @@
+/**
+ * Asynchronous TokensAPI usage backfill + the session model-usage API payload
+ * (docs/model-gateway-design.zh.md §5.8/§5.9). The gateway records the upstream
+ * X-Oneapi-Request-Id of every attempt; this service queries the existing new-api user log
+ * endpoint (`GET /api/log/self?request_id=...`) with the operator's personal access token,
+ * aggregates consumption (type 2) and error (type 5) logs, and stores the normalized result
+ * in `model_requests`. TokensAPI itself is not modified and its credentials never leave
+ * memory / the configured file.
+ */
+import { readFileSync } from "node:fs";
+import {
+  EMPTY_USAGE_TOTALS, type ModelRequestAttempt, type ModelRequestStore, type ModelRequestUsage, type ModelRequestUsageCandidate,
+  type ModelRequestUsageLog, type ModelRequestUsageTotals, type ModelRequestRow,
+} from "@agent-bridge/database";
+
+export interface TokensApiLogsOptions {
+  baseUrl: string;
+  accessToken?: string;
+  accessTokenFile?: string;
+  userId: string;
+  pollMs?: number;
+  timeoutMs?: number;
+  maxAttempts?: number;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  pageSize?: number;
+  maxPages?: number;
+  maxRowsPerTick?: number;
+}
+
+export interface ModelUsageBackfillOptions extends TokensApiLogsOptions {
+  store: ModelRequestStore;
+  log?: { info(obj: object, msg?: string): void; warn(obj: object, msg?: string): void };
+}
+
+interface BackfillLog { info(obj: object, msg?: string): void; warn(obj: object, msg?: string): void }
+
+class TokensApiLogError extends Error {
+  constructor(readonly code: string) { super(code); }
+}
+
+function numberValue(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  if (typeof value === "string" && value.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch { /* not JSON */ }
+  }
+  return undefined;
+}
+
+/** Normalize one new-api `/api/log/self` item; only billing/error metadata is kept (never prompts). */
+export function parseTokensApiLogItem(raw: unknown, fallbackRequestId: string): ModelRequestUsageLog | undefined {
+  const row = recordValue(raw);
+  if (!row) return undefined;
+  const other = recordValue(row.other) ?? {};
+  const type = numberValue(row.type) ?? 0;
+  const tokensApiRequestId = stringValue(row.request_id) ?? fallbackRequestId;
+  const promptTokens = numberValue(row.prompt_tokens) ?? numberValue(other.prompt_tokens);
+  const inputTokens = numberValue(row.input_tokens) ?? promptTokens ?? numberValue(other.input_tokens);
+  const completionTokens = numberValue(row.completion_tokens) ?? numberValue(row.output_tokens) ?? numberValue(other.completion_tokens);
+  const cacheTokens = numberValue(row.cache_tokens) ?? numberValue(other.cache_tokens) ?? numberValue(other.cached_tokens);
+  const quota = numberValue(row.quota) ?? numberValue(other.quota);
+  const statusCode = numberValue(other.status_code) ?? numberValue(other.status);
+  const status = statusCode !== undefined ? String(statusCode) : stringValue(other.status);
+  const content = typeof row.content === "string" && row.content.trim() ? row.content.trim().slice(0, 1000) : undefined;
+  const log: ModelRequestUsageLog = { tokensApiRequestId, type };
+  if (inputTokens !== undefined) log.inputTokens = inputTokens;
+  if (promptTokens !== undefined) log.promptTokens = promptTokens;
+  if (completionTokens !== undefined) log.completionTokens = completionTokens;
+  if (cacheTokens !== undefined) log.cacheTokens = cacheTokens;
+  if (quota !== undefined) log.quota = quota;
+  const modelName = stringValue(row.model_name) ?? stringValue(other.model_name);
+  const upstreamModelName = stringValue(other.upstream_model_name);
+  const requestedModel = stringValue(other.requested_model);
+  const isModelMapped = typeof other.is_model_mapped === "boolean" ? other.is_model_mapped : undefined;
+  const errorType = stringValue(other.error_type);
+  const errorCode = stringValue(other.error_code);
+  if (modelName) log.modelName = modelName;
+  if (upstreamModelName) log.upstreamModelName = upstreamModelName;
+  if (requestedModel) log.requestedModel = requestedModel;
+  if (isModelMapped !== undefined) log.isModelMapped = isModelMapped;
+  if (content) log.content = content;
+  if (status) log.status = status;
+  if (errorType) log.errorType = errorType;
+  if (errorCode) log.errorCode = errorCode;
+  return log;
+}
+
+function addLogToTotals(totals: ModelRequestUsageTotals, log: ModelRequestUsageLog): void {
+  totals.inputTokens += log.inputTokens ?? 0;
+  totals.promptTokens += log.promptTokens ?? 0;
+  totals.completionTokens += log.completionTokens ?? 0;
+  totals.cacheTokens += log.cacheTokens ?? 0;
+  totals.quota += log.quota ?? 0;
+  if (log.type === 2) totals.consumptionLogs += 1;
+  if (log.type === 5) totals.errorLogs += 1;
+}
+
+export function computeUsageTotals(logs: ModelRequestUsageLog[]): ModelRequestUsageTotals {
+  const totals: ModelRequestUsageTotals = { ...EMPTY_USAGE_TOTALS };
+  for (const log of logs) addLogToTotals(totals, log);
+  return totals;
+}
+
+function logFingerprint(log: ModelRequestUsageLog): string {
+  return [
+    log.tokensApiRequestId, log.type, log.modelName ?? "", log.quota ?? "",
+    log.inputTokens ?? "", log.completionTokens ?? "", log.cacheTokens ?? "",
+    log.status ?? "", log.errorType ?? "", log.errorCode ?? "", log.content ?? "",
+  ].join("\u0000");
+}
+
+function dedupeLogs(logs: ModelRequestUsageLog[]): ModelRequestUsageLog[] {
+  const seen = new Set<string>();
+  const out: ModelRequestUsageLog[] = [];
+  for (const log of logs) {
+    const key = logFingerprint(log);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(log);
+  }
+  return out;
+}
+
+export class ModelUsageBackfill {
+  private readonly store: ModelRequestStore;
+  private readonly log: BackfillLog;
+  private readonly baseUrl: string;
+  private readonly accessToken?: string;
+  private readonly accessTokenFile?: string;
+  private readonly userId: string;
+  private readonly pollMs: number;
+  private readonly timeoutMs: number;
+  private readonly maxAttempts: number;
+  private readonly retryBaseMs: number;
+  private readonly retryMaxMs: number;
+  private readonly pageSize: number;
+  private readonly maxPages: number;
+  private readonly maxRowsPerTick: number;
+  private timer: NodeJS.Timeout | undefined;
+  private running = false;
+  private stopped = true;
+  private lastTokenError: string | undefined;
+  private warnedDisabled = false;
+
+  constructor(options: ModelUsageBackfillOptions) {
+    this.store = options.store;
+    this.log = options.log ?? { info() {}, warn() {} };
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.accessToken = options.accessToken;
+    this.accessTokenFile = options.accessTokenFile;
+    this.userId = options.userId;
+    this.pollMs = options.pollMs ?? 15_000;
+    this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.maxAttempts = Math.max(1, options.maxAttempts ?? 8);
+    this.retryBaseMs = options.retryBaseMs ?? 30_000;
+    this.retryMaxMs = options.retryMaxMs ?? 1_800_000;
+    this.pageSize = Math.max(1, Math.min(options.pageSize ?? 100, 100));
+    this.maxPages = Math.max(1, options.maxPages ?? 5);
+    this.maxRowsPerTick = Math.max(1, options.maxRowsPerTick ?? 20);
+  }
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.timer = setInterval(() => void this.tick(), this.pollMs);
+    this.timer.unref();
+    void this.tick();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  private async tick(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    try { await this.runOnce(); }
+    catch (error) { this.log.warn({ error: error instanceof Error ? error.message : String(error) }, "model usage backfill tick failed"); }
+    finally { this.running = false; }
+  }
+
+  /** One bounded pass over due rows. Public so tests can step it deterministically. */
+  async runOnce(now = Date.now()): Promise<number> {
+    const token = this.resolveToken();
+    if (!token) {
+      if (!this.warnedDisabled) {
+        this.warnedDisabled = true;
+        this.log.warn({}, "TokensAPI usage backfill is waiting: no accessible access token");
+      }
+      return 0;
+    }
+    const candidates = this.store.usageCandidates(this.maxAttempts, 500, { now, baseMs: this.retryBaseMs, maxMs: this.retryMaxMs });
+    let processed = 0;
+    for (const candidate of candidates) {
+      if (processed >= this.maxRowsPerTick) break;
+      processed += 1;
+      await this.processCandidate(candidate, token, now);
+    }
+    return processed;
+  }
+
+  private resolveToken(): string | undefined {
+    const file = this.accessTokenFile;
+    if (file) {
+      try {
+        const token = readFileSync(file, "utf8").trim();
+        if (token) return token;
+        this.noteTokenError("access token file is empty");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.noteTokenError(message);
+      }
+    }
+    return this.accessToken?.trim() || undefined;
+  }
+
+  private noteTokenError(message: string): void {
+    if (message === this.lastTokenError) return;
+    this.lastTokenError = message;
+    this.log.warn({ error: message }, "cannot read TOKENSAPI_ACCESS_TOKEN_FILE; usage backfill waits");
+  }
+
+  private async processCandidate(
+    candidate: ModelRequestUsageCandidate,
+    token: string, now: number,
+  ): Promise<void> {
+    const attempts = candidate.usageAttempts + 1;
+    const ids = [...new Set(candidate.attempts
+      .map((attempt) => attempt.tokensApiRequestId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0))];
+    if (!ids.length) {
+      // A request that never reached TokensAPI (transport failure, local error) has no billing
+      // log to find: say so instead of showing zero usage as a success.
+      const usage: ModelRequestUsage = {
+        logs: [], totals: { ...EMPTY_USAGE_TOTALS }, missing: [], reason: "no_tokens_api_request_id", fetchedAt: now,
+      };
+      this.store.saveUsage(candidate.requestId, "unavailable", usage, attempts, now, now);
+      return;
+    }
+    const byId = new Map<string, ModelRequestUsageLog[]>();
+    for (const log of candidate.usage?.logs ?? []) {
+      const list = byId.get(log.tokensApiRequestId) ?? [];
+      list.push(log);
+      byId.set(log.tokensApiRequestId, list);
+    }
+    let lastError: string | undefined;
+    for (const id of ids) {
+      try {
+        const logs = await this.fetchLogsForRequestId(id, token);
+        if (logs.length > 0) byId.set(id, logs);
+      } catch (error) {
+        lastError = error instanceof TokensApiLogError ? error.code : "fetch_failed";
+        break;
+      }
+    }
+    const merged = dedupeLogs([...byId.values()].flat());
+    const missing = ids.filter((id) => !merged.some((log) => log.tokensApiRequestId === id));
+    const maxed = attempts >= this.maxAttempts;
+    let status: string;
+    let reason: string | undefined;
+    if (missing.length === 0) status = "done";
+    else if (maxed) {
+      status = merged.length > 0 ? "partial" : "unavailable";
+      reason = "logs_not_found";
+    } else {
+      status = merged.length > 0 ? "partial" : "pending";
+    }
+    const usage: ModelRequestUsage = {
+      logs: merged,
+      totals: computeUsageTotals(merged),
+      missing,
+      ...(reason ? { reason } : {}),
+      ...(lastError ? { lastError } : {}),
+      fetchedAt: now,
+    };
+    this.store.saveUsage(candidate.requestId, status, usage, attempts, now, now);
+  }
+
+  private async fetchLogsForRequestId(requestId: string, token: string): Promise<ModelRequestUsageLog[]> {
+    const base = this.baseUrl;
+    const collected: ModelRequestUsageLog[] = [];
+    for (let page = 1; page <= this.maxPages; page++) {
+      const url = new URL(`${base}/api/log/self`);
+      url.searchParams.set("request_id", requestId);
+      url.searchParams.set("p", String(page));
+      url.searchParams.set("page_size", String(this.pageSize));
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "new-api-user": this.userId,
+            accept: "application/json",
+          },
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
+      } catch (error) {
+        const name = error instanceof Error ? error.name : "";
+        throw new TokensApiLogError(name === "TimeoutError" || name === "AbortError" ? "timeout" : "network");
+      }
+      if (!response.ok) throw new TokensApiLogError(`http_${response.status}`);
+      let body: unknown;
+      try { body = await response.json(); }
+      catch { throw new TokensApiLogError("invalid_json"); }
+      const payload = recordValue(body);
+      if (!payload) throw new TokensApiLogError("unexpected_response");
+      if (payload.success === false) throw new TokensApiLogError("api_error");
+      const data = payload.data;
+      const items = Array.isArray(data) ? data : recordValue(data)?.items;
+      if (!Array.isArray(items)) throw new TokensApiLogError("unexpected_response");
+      for (const item of items) {
+        const parsed = parseTokensApiLogItem(item, requestId);
+        if (parsed) collected.push(parsed);
+      }
+      const total = Array.isArray(data) ? undefined : numberValue(recordValue(data)?.total);
+      if (items.length < this.pageSize) break;
+      if (total !== undefined && page * this.pageSize >= total) break;
+    }
+    return dedupeLogs(collected);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only API payload (`GET /api/v1/sessions/:id/model-usage`)
+// ---------------------------------------------------------------------------
+
+export interface ModelUsageSummary {
+  requestCount: number;
+  servedCount: number;
+  failedCount: number;
+  clientAbortedCount: number;
+  fallbackCount: number;
+  cooldownSkipCount: number;
+  actualModels: Array<{ provider: string | null; model: string; count: number }>;
+  requestedModels: Array<{ model: string; count: number }>;
+  usage: {
+    status: "none" | "pending" | "partial" | "done" | "unavailable";
+    counts: { pending: number; partial: number; done: number; unavailable: number };
+    backfillEnabled: boolean;
+    resolvedRequests: number;
+    totals: ModelRequestUsageTotals;
+  };
+}
+
+export interface ModelUsageRequestItem {
+  requestId: string;
+  endpoint: string | null;
+  attributionSource: string | null;
+  requestedModel: string | null;
+  servedProvider: string | null;
+  servedModel: string | null;
+  finalStatus: number | null;
+  stream: boolean;
+  clientAborted: boolean;
+  startedAt: number | null;
+  finishedAt: number | null;
+  totalMs: number | null;
+  fallback: boolean;
+  attempts: ModelRequestAttempt[];
+  usage: {
+    status: string;
+    attempts: number;
+    fetchedAt: number | null;
+    totals: ModelRequestUsageTotals | null;
+    logs: ModelRequestUsageLog[];
+    missing: string[];
+    reason?: string;
+    lastError?: string;
+  };
+}
+
+export interface SessionModelUsagePayload {
+  sessionId: string;
+  summary: ModelUsageSummary;
+  requests: ModelUsageRequestItem[];
+}
+
+/** A request fell back when more than one candidate actually hit an upstream. */
+export function isFallbackRow(attempts: ModelRequestAttempt[]): boolean {
+  const tried = attempts.filter((attempt) => !attempt.skipped
+    && (attempt.status !== undefined || attempt.error !== undefined || attempt.ms !== undefined));
+  return tried.length > 1;
+}
+
+function usageStatusFor(counts: ModelUsageSummary["usage"]["counts"], total: number): ModelUsageSummary["usage"]["status"] {
+  if (total === 0) return "none";
+  if (counts.done === total) return "done";
+  if (counts.pending === total) return "pending";
+  if (counts.unavailable === total) return "unavailable";
+  return "partial";
+}
+
+export function emptyModelUsagePayload(sessionId: string, backfillEnabled: boolean): SessionModelUsagePayload {
+  return {
+    sessionId,
+    summary: {
+      requestCount: 0, servedCount: 0, failedCount: 0, clientAbortedCount: 0,
+      fallbackCount: 0, cooldownSkipCount: 0, actualModels: [], requestedModels: [],
+      usage: {
+        status: "none", counts: { pending: 0, partial: 0, done: 0, unavailable: 0 },
+        backfillEnabled, resolvedRequests: 0, totals: { ...EMPTY_USAGE_TOTALS },
+      },
+    },
+    requests: [],
+  };
+}
+
+function requestItem(row: ModelRequestRow): ModelUsageRequestItem {
+  const logs = row.usage?.logs ?? [];
+  return {
+    requestId: row.requestId,
+    endpoint: row.endpoint,
+    attributionSource: row.attributionSource,
+    requestedModel: row.requestedModel,
+    servedProvider: row.servedProvider,
+    servedModel: row.servedModel,
+    finalStatus: row.finalStatus,
+    stream: row.stream,
+    clientAborted: row.clientAborted,
+    startedAt: row.startedAt,
+    finishedAt: row.finishedAt,
+    totalMs: row.totalMs,
+    fallback: isFallbackRow(row.attempts),
+    attempts: row.attempts,
+    usage: {
+      status: row.usageStatus,
+      attempts: row.usageAttempts,
+      fetchedAt: row.usageFetchedAt,
+      totals: logs.length > 0 ? computeUsageTotals(logs) : null,
+      logs,
+      missing: row.usage?.missing ?? [],
+      ...(row.usage?.reason ? { reason: row.usage.reason } : {}),
+      ...(row.usage?.lastError ? { lastError: row.usage.lastError } : {}),
+    },
+  };
+}
+
+export function buildModelUsagePayload(
+  store: ModelRequestStore, sessionId: string, requestsLimit: number, backfillEnabled: boolean,
+): SessionModelUsagePayload {
+  const all = store.sessionRows(sessionId, 0);
+  const counts = { pending: 0, partial: 0, done: 0, unavailable: 0 };
+  const actual = new Map<string, { provider: string | null; model: string; count: number }>();
+  const requested = new Map<string, number>();
+  const allLogs: ModelRequestUsageLog[] = [];
+  let servedCount = 0, clientAbortedCount = 0, fallbackCount = 0, cooldownSkipCount = 0, resolvedRequests = 0;
+  for (const row of all) {
+    if (row.servedModel) servedCount += 1;
+    if (row.clientAborted) clientAbortedCount += 1;
+    if (isFallbackRow(row.attempts)) fallbackCount += 1;
+    cooldownSkipCount += row.attempts.filter((attempt) => attempt.skipped === "cooldown").length;
+    if (row.usageStatus === "pending" || row.usageStatus === "partial" || row.usageStatus === "done" || row.usageStatus === "unavailable") {
+      counts[row.usageStatus] += 1;
+    } else {
+      counts.pending += 1;
+    }
+    if (row.servedModel) {
+      const key = `${row.servedProvider ?? ""}/${row.servedModel}`;
+      const entry = actual.get(key) ?? { provider: row.servedProvider, model: row.servedModel, count: 0 };
+      entry.count += 1;
+      actual.set(key, entry);
+    }
+    if (row.requestedModel) requested.set(row.requestedModel, (requested.get(row.requestedModel) ?? 0) + 1);
+    const logs = row.usage?.logs ?? [];
+    if (logs.length > 0) {
+      resolvedRequests += 1;
+      allLogs.push(...logs);
+    }
+  }
+  const recent = store.sessionRows(sessionId, requestsLimit).map(requestItem);
+  return {
+    sessionId,
+    summary: {
+      requestCount: all.length,
+      servedCount,
+      failedCount: all.length - servedCount,
+      clientAbortedCount,
+      fallbackCount,
+      cooldownSkipCount,
+      actualModels: [...actual.values()].sort((a, b) => b.count - a.count || a.model.localeCompare(b.model)),
+      requestedModels: [...requested.entries()].map(([model, count]) => ({ model, count }))
+        .sort((a, b) => b.count - a.count || a.model.localeCompare(b.model)),
+      usage: {
+        status: usageStatusFor(counts, all.length),
+        counts,
+        backfillEnabled,
+        resolvedRequests,
+        totals: computeUsageTotals(allLogs),
+      },
+    },
+    requests: recent,
+  };
+}

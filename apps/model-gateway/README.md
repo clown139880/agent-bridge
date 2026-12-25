@@ -17,10 +17,23 @@ node apps/model-gateway/dist/index.js
 - Tests only: `MODEL_GATEWAY_ALLOW_ANON=true` binds loopback without a key.
 - Upstream credentials come from `key_ref` (`env:NAME` in the process env, or
   `openbao:path#field` via `OPENBAO_ADDR` + `OPENBAO_TOKEN_FILE`). The registry never holds keys.
+- `MODEL_GATEWAY_REQUEST_LOG` (optional) appends one metadata-only JSONL line per completed model
+  request (models, timings, attribution, attempts, TokensAPI request ids); request/response bodies,
+  prompts and credentials are never written. The Control Plane tails it into SQLite.
+- Attribution (session level only): `x-agent-bridge-session` (Pi extension) > Codex
+  `x-codex-turn-metadata` / `thread-id` / `session-id` > Claude `x-claude-code-session-id`
+  (mapped by the Control Plane). Internal `x-agent-bridge-*` headers are never forwarded upstream.
 
 Endpoints: `GET /health` (open), `GET /v1/models`, `POST /v1/responses`, `POST /v1/messages`,
 `POST /v1/messages/count_tokens`, `POST /v1/chat/completions` (all bearer / `x-api-key`).
 Bodies and responses are piped untouched; responses are only ever rewritten before the first byte.
+
+Fallback and cooldown happen only for TokensAPI HTTP error responses with a retryable status
+(`408, 429, 500, 502, 503, 504, 520-524, 529`) received before the first response byte. Response
+bodies are never inspected for keywords. Network/DNS/TLS/timeouts answer a synthesized 502/504
+without trying another model or cooling one down; a client disconnect never penalises an upstream.
+Each upstream response's `X-Oneapi-Request-Id` (case-insensitive) is captured into the attempt
+record and used later by the Control Plane for TokensAPI usage lookup.
 
 ## Deploy (HAL)
 

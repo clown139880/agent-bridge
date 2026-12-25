@@ -10,8 +10,13 @@ Type=simple
 WorkingDirectory=/root/agent-bridge
 ExecStart=/usr/bin/node /root/agent-bridge/apps/model-gateway/dist/index.js
 # MODEL_REGISTRY, MODEL_GATEWAY_HOST/PORT/KEY_FILE, OPENBAO_ADDR/TOKEN_FILE, gateway upstream key envs.
+# Optional MODEL_GATEWAY_REQUEST_LOG should point inside StateDirectory (e.g.
+# /var/lib/agent-model-gateway/requests.jsonl) so the service can write it.
 # The unit is only installed when this file exists and enables the gateway (deploy/hal/deploy.sh).
 EnvironmentFile=/etc/agent-bridge/model-gateway.env
+# Writable metadata-log directory for MODEL_GATEWAY_REQUEST_LOG; the path itself stays in deployment config.
+StateDirectory=agent-model-gateway
+StateDirectoryMode=0750
 Restart=always
 RestartSec=2
 StandardOutput=journal

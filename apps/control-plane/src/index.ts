@@ -21,6 +21,7 @@ const control = new ControlPlane(store, {
   sse: config.sse,
   bridgeUpdate: config.bridgeUpdate,
   modelConfig: config.modelConfig,
+  modelObservability: config.modelObservability,
   webhook: config.webhook,
   noticeTarget: config.noticeTarget,
   fleetNoticeTarget: config.fleetNoticeTarget,

@@ -26,6 +26,11 @@ const duration = (name: string, fallback: number): number => {
   if (!Number.isFinite(value) || value <= 0) throw new Error(`${name} must be a positive number of milliseconds`);
   return value;
 };
+const integer = (name: string, fallback: number): number => {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
+  return value;
+};
 const bridgeUpdateSource = process.env.BRIDGE_UPDATE_SOURCE;
 // The fleet is offered the version this control-plane was deployed from, so a deploy
 // never needs an .env edit. BRIDGE_LATEST_VERSION remains as an explicit override.
@@ -89,6 +94,9 @@ export const config = {
     keyFile: process.env.MODEL_GATEWAY_KEY_FILE || undefined,
     key: process.env.MODEL_GATEWAY_KEY || undefined,
   } : undefined,
+  // Session-level model gateway observability (docs/model-gateway-design.zh.md §5.7/§5.8):
+  // the optional gateway JSONL request log and the optional TokensAPI usage-log backfill.
+  modelObservability: modelObservabilityConfig(),
   // Secrets in OpenBao (docs/secrets-design.zh.md); off unless both are set.
   secrets: process.env.OPENBAO_ADDR && process.env.OPENBAO_TOKEN_FILE ? {
     address: process.env.OPENBAO_ADDR, tokenFile: process.env.OPENBAO_TOKEN_FILE, mount: process.env.OPENBAO_KV_MOUNT,
@@ -143,6 +151,38 @@ export const config = {
     } : undefined,
   },
 };
+
+/**
+ * MODEL_GATEWAY_REQUEST_LOG is the same env name the gateway uses. TokensAPI backfill is
+ * disabled (rows stay pending) unless the base URL, an access token (value or file) and the
+ * numeric user id are all present. Secret values are never logged.
+ */
+function modelObservabilityConfig() {
+  const requestLogPath = process.env.MODEL_GATEWAY_REQUEST_LOG?.trim() || undefined;
+  const tokensApiLogsBaseUrl = process.env.TOKENSAPI_LOGS_BASE_URL?.trim() || undefined;
+  const tokensApiUserId = process.env.TOKENSAPI_USER_ID?.trim() || undefined;
+  const tokensApiAccessToken = process.env.TOKENSAPI_ACCESS_TOKEN?.trim() || undefined;
+  const tokensApiAccessTokenFile = process.env.TOKENSAPI_ACCESS_TOKEN_FILE?.trim() || undefined;
+  const tokensApi = tokensApiLogsBaseUrl && tokensApiUserId && (tokensApiAccessToken || tokensApiAccessTokenFile)
+    ? {
+      baseUrl: tokensApiLogsBaseUrl,
+      userId: tokensApiUserId,
+      accessToken: tokensApiAccessToken,
+      accessTokenFile: tokensApiAccessTokenFile,
+      pollMs: duration("TOKENSAPI_LOGS_POLL_MS", 15_000),
+      timeoutMs: duration("TOKENSAPI_LOGS_TIMEOUT_MS", 10_000),
+      maxAttempts: integer("TOKENSAPI_LOGS_MAX_ATTEMPTS", 8),
+      retryBaseMs: duration("TOKENSAPI_LOGS_RETRY_BASE_MS", 30_000),
+      retryMaxMs: duration("TOKENSAPI_LOGS_RETRY_MAX_MS", 1_800_000),
+    }
+    : undefined;
+  if (!requestLogPath && !tokensApi) return undefined;
+  return {
+    requestLogPath,
+    tailMs: duration("MODEL_GATEWAY_REQUEST_LOG_POLL_MS", 2_000),
+    tokensApi,
+  };
+}
 
 function sources(name: string): string[] {
   return (process.env[name] ?? "").split(",").map((item) => item.trim()).filter(Boolean);

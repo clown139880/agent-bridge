@@ -12,9 +12,11 @@ const MODELS = JSON.parse(process.env.PI_MOCK_MODELS ?? '[]');
 let provider = "";
 let modelId = "";
 let session = "";
+const extensions = [];
 for (let i = 0; i < process.argv.length; i++) {
   if (process.argv[i] === "--provider" && process.argv[i + 1]) provider = process.argv[i + 1];
   if (process.argv[i] === "--session" && process.argv[i + 1]) session = process.argv[i + 1];
+  if (process.argv[i] === "--extension" && process.argv[i + 1]) extensions.push(process.argv[i + 1]);
   if (process.argv[i] === "--model" && process.argv[i + 1]) modelId = process.argv[i + 1].includes("/")
     ? process.argv[i + 1].slice(process.argv[i + 1].indexOf("/") + 1)
     : process.argv[i + 1];
@@ -25,7 +27,7 @@ function log(line) {
 }
 // Record the launch-time provider/model so tests can assert what pi was started
 // with (mirrors the provider-qualified model-id resolution in the adapter).
-log(JSON.stringify({ type: "launch", provider, model: modelId, ...(session ? { session } : {}) }));
+log(JSON.stringify({ type: "launch", provider, model: modelId, ...(session ? { session } : {}), extensions }));
 // Like pi itself: an unknown --session prints to stderr and exits before any RPC.
 if (session && session === process.env.PI_MOCK_MISSING_SESSION) {
   process.stderr.write(`No session found matching '${session}'\n`);

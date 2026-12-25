@@ -103,6 +103,18 @@ test("a resumed session with no requested model lets pi restore the model its se
   assert.deepEqual([asked.provider, asked.model], ["mock", "model-b"], "a requested model still goes on the command line");
 });
 
+test("every pi launch loads the attribution extension, even without MCP config", async () => {
+  const adapter = makeAdapter("model-a");
+  await adapter.startSession("run-attr", tmpdir());
+  const launch = readCommands().find((c) => c.type === "launch") as { extensions?: string[] } | undefined;
+  assert.ok(launch, "expected a launch record");
+  assert.ok(Array.isArray(launch.extensions), "the mock pi records --extension flags");
+  assert.ok(launch.extensions.some((path) => path.endsWith("agent-bridge-attribution.ts")),
+    "session attribution is loaded unconditionally");
+  assert.ok(!launch.extensions.some((path) => path.endsWith("agent-bridge-mcp.ts")),
+    "the MCP extension still needs its control URL/token");
+});
+
 test("startSession with a model launches pi and records the session", async () => {
   const adapter = makeAdapter();
   const sessionId = await adapter.startSession("run-1", tmpdir(), undefined, undefined, "mock/model-b");

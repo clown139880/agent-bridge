@@ -13,6 +13,8 @@ export interface GatewayConfig {
   registryPath: string;
   key: ClientKeySource | undefined;
   openbao?: { address: string; tokenFile: string; mount?: string };
+  /** Optional JSONL request metadata log (MODEL_GATEWAY_REQUEST_LOG); undefined = no file. */
+  requestLogPath?: string;
   version: string;
 }
 
@@ -48,6 +50,7 @@ export function gatewayConfig(env: NodeJS.ProcessEnv = process.env): GatewayConf
     registryPath,
     key,
     openbao,
+    requestLogPath: env.MODEL_GATEWAY_REQUEST_LOG?.trim() || undefined,
     version: env.MODEL_GATEWAY_VERSION || packageVersion(),
   };
 }

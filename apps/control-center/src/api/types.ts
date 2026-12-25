@@ -56,6 +56,49 @@ export interface SessionDetail {
   session: Session; approvals: Pending[]; userInput: Pending[]; workers: Worker[]; streamCursor: string;
   view?: Omit<ViewPage, "streamCursor">; changes?: Omit<ViewChanges, "streamCursor">;
 }
+/** Session-level model gateway usage (GET /sessions/{id}/model-usage). Metadata only: no prompts or keys. */
+export interface ModelUsageTotals {
+  inputTokens: number; promptTokens: number; completionTokens: number; cacheTokens: number; quota: number;
+  consumptionLogs: number; errorLogs: number;
+}
+export interface ModelUsageLog {
+  tokensApiRequestId: string; type: number; inputTokens?: number; promptTokens?: number;
+  completionTokens?: number; cacheTokens?: number; quota?: number;
+  modelName?: string; upstreamModelName?: string; requestedModel?: string; isModelMapped?: boolean;
+  content?: string; status?: string; errorType?: string; errorCode?: string;
+}
+export interface ModelUsageAttempt {
+  provider: string; model: string; status?: number; ms?: number; error?: string;
+  skipped?: "protocol" | "cooldown"; cooldownMs?: number; cooldownTriggerRequestId?: string;
+  tokensApiRequestId?: string;
+}
+export interface ModelUsageRequest {
+  requestId: string; endpoint: string | null; attributionSource: string | null;
+  requestedModel: string | null; servedProvider: string | null; servedModel: string | null;
+  finalStatus: number | null; stream: boolean; clientAborted: boolean;
+  startedAt: number | null; finishedAt: number | null; totalMs: number | null;
+  fallback: boolean; attempts: ModelUsageAttempt[];
+  usage: {
+    status: string; attempts: number; fetchedAt: number | null;
+    totals: ModelUsageTotals | null; logs: ModelUsageLog[]; missing: string[];
+    reason?: string; lastError?: string;
+  };
+}
+export interface SessionModelUsage {
+  sessionId: string;
+  summary: {
+    requestCount: number; servedCount: number; failedCount: number; clientAbortedCount: number;
+    fallbackCount: number; cooldownSkipCount: number;
+    actualModels: Array<{ provider: string | null; model: string; count: number }>;
+    requestedModels: Array<{ model: string; count: number }>;
+    usage: {
+      status: "none" | "pending" | "partial" | "done" | "unavailable";
+      counts: { pending: number; partial: number; done: number; unavailable: number };
+      backfillEnabled: boolean; resolvedRequests: number; totals: ModelUsageTotals;
+    };
+  };
+  requests: ModelUsageRequest[];
+}
 export interface Envelope {
   cursor: string; eventId: string; type: string; sessionId: string | null;
   resource: { kind: string; id: string }; data: unknown;

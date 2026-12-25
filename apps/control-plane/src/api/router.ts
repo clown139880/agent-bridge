@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { NOTICE_LEVELS, pendingWire, type Store, type AgentControlStore, type PendingRow, type ActionRow, type NoticeLevel } from "@agent-bridge/database";
+import { NOTICE_LEVELS, pendingWire, type Store, type AgentControlStore, type PendingRow, type ActionRow, type NoticeLevel, type ModelRequestStore } from "@agent-bridge/database";
 import { parseWorkerId, workerId as buildWorkerId, type AgentType, type ActionKind, type ApprovalChoice, type ControlToBridgeMessage } from "@agent-bridge/protocol";
 import { BridgeRegistry } from "../bridge-registry.js";
 import type { MemoryReviewRoutes } from "../memory-review.js";
@@ -14,6 +14,7 @@ import { AgentControlSse, SseCursorError } from "./sse.js";
 import { ActionServiceError, SessionActionService } from "./session-actions.js";
 import type { Transcribe } from "../transcribe.js";
 import { ApiProblem, integerParam as integer, jsonBody, stringField as string, attachmentsField, uploadRequest } from "./validation.js";
+import { buildModelUsagePayload, emptyModelUsagePayload } from "../model-usage.js";
 
 /** Longer notices are split by the connector; this only bounds what one request may queue. */
 const NOTICE_MAX_CHARS = 20_000;
@@ -60,6 +61,10 @@ interface ApiOptions {
   transcribe?: Transcribe;
   /** Chat connectors' room/thread → session bindings (/api/v1/conversations). */
   conversations?: Conversations;
+  /** Session-level model gateway observability rows (/api/v1/sessions/:id/model-usage). */
+  modelRequests?: ModelRequestStore;
+  /** Whether the TokensAPI usage backfill is configured; lets the UI tell "syncing" from "not configured". */
+  modelUsageBackfillEnabled?: boolean;
   sseKeepaliveMs: number; ssePollMs: number; sseMaxBackpressure: number; actionTimeoutMs: number; }
 
 function equalSecret(left: string, right: string): boolean {
@@ -148,6 +153,8 @@ export class AgentControlApi {
         if(!row)throw new ApiProblem(404,"action_not_found","action not found");this.ok(response,actionJson(row));return true;}
       const detail=url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/detail$/);
       if(request.method==="GET"&&detail){this.sessionDetail(url,response,decodeURIComponent(detail[1]!));return true;}
+      const modelUsage=url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/model-usage$/);
+      if(request.method==="GET"&&modelUsage){this.sessionModelUsage(url,response,decodeURIComponent(modelUsage[1]!));return true;}
       const view=url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/(view|view\/changes|view\/entries\/[^/]+|events\/[^/]+)$/);
       if(request.method==="GET"&&view){this.sessionView(url,response,decodeURIComponent(view[1]!),view[2]!);return true;}
       const session=url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)(?:\/(runs|events|turns|interrupt|untrust|title))?$/);
@@ -710,6 +717,15 @@ export class AgentControlApi {
       if(error instanceof Error&&error.message==="session_not_found")throw new ApiProblem(404,"session_not_found","session not found");
       throw error;
     }
+  }
+  /** Session-level model gateway usage: aggregate summary + the most recent request details (metadata only). */
+  private sessionModelUsage(url:URL,response:ServerResponse,sessionId:string):void{
+    if(!this.store.session(sessionId))throw new ApiProblem(404,"session_not_found","session not found");
+    const enabled=this.options.modelUsageBackfillEnabled===true;
+    const limit=integer(url.searchParams.get("limit"),"limit",20,1,100);
+    this.ok(response,this.options.modelRequests
+      ? buildModelUsagePayload(this.options.modelRequests,sessionId,limit,enabled)
+      : emptyModelUsagePayload(sessionId,enabled));
   }
   /** The conversation view (packages/database/src/view.ts): snapshot pages, changes since a revision, older items, whole events. */
   private sessionView(url:URL,response:ServerResponse,sessionId:string,path:string):void{

@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 import type { Duplex } from "node:stream";
 import pino from "pino";
 import { WebSocket, WebSocketServer } from "ws";
-import { AgentControlStore, ConversationMemoryStore, decodeEventBody, RESUME_PROMPT_PREFIX, setRedactedSecrets, Store, type PendingRow } from "@agent-bridge/database";
+import { AgentControlStore, ConversationMemoryStore, decodeEventBody, ModelRequestStore, RESUME_PROMPT_PREFIX, setRedactedSecrets, Store, type PendingRow } from "@agent-bridge/database";
 import {
   parseMessage,
   statusForEvent,
@@ -49,6 +49,8 @@ import { SessionContacts } from "./mcp/contacts.js";
 import { CallNotices } from "./call-notices.js";
 import { compareBridgeVersions } from "./bridge-version.js";
 import { ModelConfigService, type ModelConfigServiceOptions } from "./model-config.js";
+import { ModelRequestLogTailer } from "./model-request-log.js";
+import { ModelUsageBackfill, type TokensApiLogsOptions } from "./model-usage.js";
 import { CanvasService, type CanvasOptions } from "./canvas.js";
 import { PostDeployResumer } from "./post-deploy.js";
 import { createHttpApp, type HttpEnv } from "./http.js";
@@ -88,6 +90,10 @@ export class ControlPlane {
   private readonly toolHub?: ToolHub;
   private readonly canvas: CanvasService;
   readonly modelConfig: ModelConfigService | undefined;
+  /** Session-level model gateway observability: tailed request rows + async TokensAPI usage. */
+  private readonly modelRequests: ModelRequestStore;
+  private readonly modelRequestLog?: ModelRequestLogTailer;
+  private readonly modelUsage?: ModelUsageBackfill;
   private readonly secrets?: SecretStore;
   private readonly toolReviewer?: ToolReviewer;
   /** Notices addressed `call:<who>`: call-bridge rings and reads them out. */
@@ -146,6 +152,14 @@ export class ControlPlane {
       };
       /** Central model gateway push (docs/model-gateway-design.zh.md §6); absent = feature off. */
       modelConfig?: ModelConfigServiceOptions;
+      /** Gateway JSONL request log + TokensAPI usage backfill (docs/model-gateway-design.zh.md §5.7/§5.8). */
+      modelObservability?: {
+        /** MODEL_GATEWAY_REQUEST_LOG; absent = do not tail a file. */
+        requestLogPath?: string;
+        tailMs?: number;
+        /** Absent = usage stays pending (TokensAPI logs disabled). */
+        tokensApi?: TokensApiLogsOptions;
+      };
       webhook?: WebhookOptions;
       /** The operator's room for lifecycle notices, e.g. `matrix:!room:server`. */
       noticeTarget?: NoticeTarget;
@@ -240,6 +254,20 @@ export class ControlPlane {
     }
     this.canvas = new CanvasService(options.canvas);
     this.modelConfig = options.modelConfig ? new ModelConfigService(this.registry, options.modelConfig) : undefined;
+    this.modelRequests = new ModelRequestStore(store.db);
+    if (options.modelObservability?.requestLogPath) {
+      this.modelRequestLog = new ModelRequestLogTailer({
+        path: options.modelObservability.requestLogPath,
+        store: this.modelRequests,
+        pollMs: options.modelObservability.tailMs,
+        log,
+      });
+    }
+    if (options.modelObservability?.tokensApi) {
+      this.modelUsage = new ModelUsageBackfill({ store: this.modelRequests, ...options.modelObservability.tokensApi, log });
+    } else if (options.modelObservability?.requestLogPath) {
+      log.info("model usage backfill disabled: TokensAPI logs are not configured");
+    }
     if (options.toolsRegistry) this.toolHub = new ToolHub(store.db, { registry: options.toolsRegistry, canvas: this.canvas, secrets, reviewer: tools,
       notify: (text, level) => this.controlStore.createNotice({ ...operator, text, level, source: "control-plane" }) });
     const hub = this.toolHub;
@@ -273,6 +301,7 @@ export class ControlPlane {
     this.controlApi = new AgentControlApi(store, this.controlStore, this.registry, {
       readToken: options.controlApiReadToken, writeToken: options.controlApiWriteToken, bridgeToken: options.bridgeToken,
       agents, memoryReviews: this.memoryReviews, conversations: this.conversations, automations: this.automations, journal, toolHub: this.toolHub,
+      modelRequests: this.modelRequests, modelUsageBackfillEnabled: Boolean(this.modelUsage),
       transcribe: options.transcribe && (secrets || options.transcribe.fallbackUrl) ? transcriber({ ...options.transcribe, secrets }) : undefined,
       onAllowSimilar: (pending, by) => this.learnFrom(pending, by),
       retitle: (sessionId) => this.retitle(sessionId),
@@ -337,6 +366,8 @@ export class ControlPlane {
     this.messages?.start();
     this.automations?.start();
     this.modelConfig?.start();
+    this.modelRequestLog?.start();
+    this.modelUsage?.start();
     this.events?.start();
     this.calls?.start();
     // Secret values never reach stored history or notices; refreshed hourly so a rotated key is covered.
@@ -395,6 +426,8 @@ export class ControlPlane {
     clearInterval(this.cleanupTimer);
     this.automations?.stop();
     this.modelConfig?.stop();
+    this.modelRequestLog?.stop();
+    this.modelUsage?.stop();
     this.events?.stop();
     this.calls?.stop();
     this.toolHub?.stop();

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import http from "node:http";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { parseRegistry } from "../packages/model-registry/src/index.js";
 import { literalKey } from "../apps/model-gateway/src/auth.js";
@@ -8,6 +11,8 @@ import { createGatewayServer } from "../apps/model-gateway/src/server.js";
 import { UpstreamKeys } from "../apps/model-gateway/src/upstream-keys.js";
 import { Cooldowns } from "../apps/model-gateway/src/cooldown.js";
 import { isRetryableStatus, retryAfterMs } from "../apps/model-gateway/src/retry.js";
+import { RequestLog, type ModelRequestLogRecord, type RequestLogSink } from "../apps/model-gateway/src/request-log.js";
+import { parseAttribution } from "../apps/model-gateway/src/attribution.js";
 
 const silentLog = { info() {}, warn() {}, error() {}, child() { return this; } } as never;
 
@@ -50,9 +55,9 @@ async function startUpstream(responder: Responder): Promise<{ port: number; requ
 }
 
 const slots: Record<"a" | "b", Responder> = { a: jsonResponder(500, { error: "no responder set" }), b: jsonResponder(500, { error: "no responder set" }) };
-function jsonResponder(status: number, payload: unknown): Responder {
+function jsonResponder(status: number, payload: unknown, headers: Record<string, string> = {}): Responder {
   return (_request, response) => {
-    response.writeHead(status, { "content-type": "application/json" });
+    response.writeHead(status, { "content-type": "application/json", ...headers });
     response.end(JSON.stringify(payload));
   };
 }
@@ -86,16 +91,16 @@ await startRelays();
 const UPSTREAM_KEYS = new UpstreamKeys(undefined, { FAKE_KEY_A: "sk-fake-a", FAKE_KEY_B: "sk-fake-b" });
 const GATEWAY_KEY = "test-gw-key-0123456789";
 
-function registryYaml(options: { defaults?: boolean; max_body_bytes?: number } = {}): string {
+function registryYaml(options: { defaults?: boolean; max_body_bytes?: number; first_byte_timeout_ms?: number; idle_timeout_ms?: number; cooldown_ms?: number; max_cooldown_ms?: number } = {}): string {
   const withDefaults = options.defaults !== false;
   return `
 version: 1
 defaults:
   ${withDefaults ? "provider: relay-a" : "# none"}
-  cooldown_ms: 40
-  max_cooldown_ms: 120
-  first_byte_timeout_ms: 2000
-  idle_timeout_ms: 1500
+  cooldown_ms: ${options.cooldown_ms ?? 40}
+  max_cooldown_ms: ${options.max_cooldown_ms ?? 120}
+  first_byte_timeout_ms: ${options.first_byte_timeout_ms ?? 2000}
+  idle_timeout_ms: ${options.idle_timeout_ms ?? 1500}
   ${options.max_body_bytes ? `max_body_bytes: ${options.max_body_bytes}` : ""}
 providers:
   relay-a:
@@ -113,6 +118,7 @@ providers:
     key_ref: env:FAKE_KEY_A
 routes:
   primary: [relay-broken/heavy, relay-a/flaky, relay-a/ok]
+  ladder: [relay-a/flaky, relay-a/ok]
   broken-only: [relay-broken/dead]
   chat-only: [relay-b/model-x]
   simple: [relay-a/ok]
@@ -127,7 +133,7 @@ interface Harness {
   close(): Promise<void>;
 }
 
-async function startGateway(registryText: string, cooldowns = new Cooldowns()): Promise<Harness> {
+async function startGateway(registryText: string, cooldowns = new Cooldowns(), requestLog?: RequestLogSink): Promise<Harness> {
   const { registry } = parseRegistry(registryText);
   const server = createGatewayServer({
     registry: () => registry,
@@ -136,6 +142,7 @@ async function startGateway(registryText: string, cooldowns = new Cooldowns()): 
     log: silentLog,
     version: "test",
     cooldowns,
+    ...(requestLog ? { requestLog } : {}),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -183,13 +190,13 @@ test("/v1/models lists route keys with stable order, limit and after_id", async 
   const gateway = await startGateway(registryYaml());
   const listed = await (await gateway.request("/v1/models")).json() as { object: string; data: Array<{ id: string; owned_by: string; display_name?: string }> };
   assert.equal(listed.object, "list");
-  assert.deepEqual(listed.data.map((model) => model.id), ["broken-only", "chat-only", "primary", "simple"]);
+  assert.deepEqual(listed.data.map((model) => model.id), ["broken-only", "chat-only", "ladder", "primary", "simple"]);
   assert.equal(listed.data[0]!.owned_by, "agent-bridge");
   assert.equal(listed.data[0]!.display_name, listed.data[0]!.id);
   const page = await (await gateway.request("/v1/models?limit=2")).json() as { data: Array<{ id: string }> };
   assert.deepEqual(page.data.map((model) => model.id), ["broken-only", "chat-only"]);
-  const next = await (await gateway.request("/v1/models?limit=2&after_id=chat-only")).json() as { data: Array<{ id: string }> };
-  assert.deepEqual(next.data.map((model) => model.id), ["primary", "simple"]);
+  const next = await (await gateway.request("/v1/models?limit=10&after_id=chat-only")).json() as { data: Array<{ id: string }> };
+  assert.deepEqual(next.data.map((model) => model.id), ["ladder", "primary", "simple"]);
   await gateway.close();
 });
 
@@ -252,46 +259,90 @@ test("count_tokens is routed on the anthropic protocol to its upstream path", as
   await gateway.close();
 });
 
-test("fallback: a dead port then a 503 model — the next ladder rung serves transparently", async () => {
+test("fallback: a retryable 503 moves to the next ladder rung", async () => {
   relayRequests.a.length = 0;
+  let failed = false;
   slots.a = (request, response, attempt) => {
     const model = servedModelOf(request);
-    if (model === "flaky" && attempt === 1) return jsonResponder(503, { error: { message: "Overloaded" } })(request, response, attempt);
+    if (model === "flaky" && !failed) {
+      failed = true;
+      return jsonResponder(503, { error: { message: "Overloaded" } })(request, response, attempt);
+    }
     return jsonResponder(200, { model })(request, response, attempt);
   };
-  const gateway = await startGateway(registryYaml());
-  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "primary" }) });
+  const entries: ModelRequestLogRecord[] = [];
+  const gateway = await startGateway(registryYaml(), new Cooldowns(), { write: (record) => { entries.push(record); } });
+  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json() as { model: string }).model, "ok");
+  const record = entries[0]!;
+  assert.deepEqual(record.tries.map((item) => `${item.provider}/${item.model}:${item.status ?? item.skipped}`), ["relay-a/flaky:503", "relay-a/ok:200"]);
+  assert.ok((record.tries[0]!.cooldownMs ?? 0) > 0, "a retryable status cools the candidate down");
+  assert.ok((record.tries[0]!.ms ?? 0) >= 0);
+  await gateway.close();
+});
+
+test("a 400 whose body says the channel is gone stays non-retryable (no keyword fallback)", async () => {
+  relayRequests.a.length = 0;
+  slots.a = jsonResponder(400, { error: { message: "No Available Channel / 暂无可用渠道 for this model" } });
+  const gateway = await startGateway(registryYaml(), new Cooldowns());
+  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) });
+  assert.equal(response.status, 400);
+  assert.match(((await response.json()) as { error: { message: string } }).error.message, /No Available Channel/);
+  assert.equal(relayRequests.a.length, 1, "a non-retryable status never falls back, whatever the body says");
+  await gateway.close();
+});
+
+test("a 429 is retryable by status and moves to the next candidate", async () => {
+  let failed = false;
+  slots.a = (request, response, attempt) => {
+    const model = servedModelOf(request);
+    if (model === "flaky" && !failed) {
+      failed = true;
+      return jsonResponder(429, { error: { message: "rate limited" } })(request, response, attempt);
+    }
+    return jsonResponder(200, { model })(request, response, attempt);
+  };
+  const gateway = await startGateway(registryYaml(), new Cooldowns());
+  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) });
   assert.equal(response.status, 200);
   assert.equal((await response.json() as { model: string }).model, "ok");
   await gateway.close();
 });
 
-test("a 429 whose body says the channel is gone is retryable and moves to the next candidate", async () => {
-  slots.a = (request, response, attempt) => {
-    const model = servedModelOf(request);
-    if (model === "flaky") return jsonResponder(429, { error: { message: "No Available Channel" } })(request, response, attempt);
-    return jsonResponder(200, { model })(request, response, attempt);
-  };
-  const gateway = await startGateway(registryYaml());
-  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "primary" }) });
-  assert.equal(response.status, 200);
-  assert.equal((await response.json() as { model: string }).model, "ok");
-  await gateway.close();
-});
-
-test("a cooled candidate is skipped on the next request while the rest of the ladder still serves", async () => {
+test("a cooled candidate is skipped with its trigger request id while the rest of the ladder still serves", async () => {
   const cooldowns = new Cooldowns();
+  const entries: ModelRequestLogRecord[] = [];
+  let flakyCalls = 0;
   slots.a = (request, response) => {
     const model = servedModelOf(request);
-    if (model === "flaky") return jsonResponder(500, { error: { message: "boom" } })(request, response, 1);
+    if (model === "flaky") {
+      flakyCalls += 1;
+      response.writeHead(503, { "content-type": "application/json", "X-Oneapi-Request-Id": "oneapi-trigger-1" });
+      response.end(JSON.stringify({ error: { message: "boom" } }));
+      return;
+    }
     return jsonResponder(200, { model })(request, response, 1);
   };
-  const gateway = await startGateway(registryYaml(), cooldowns);
-  assert.equal((await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "primary" }) })).status, 200);
-  assert.ok(cooldowns.blocked("relay-a/flaky", Date.now()) >= 0);
-  // Immediately again: flaky may be cooling now; either way the transparent answer must still be ok.
-  const second = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "primary" }) });
+  const gateway = await startGateway(registryYaml({ cooldown_ms: 60_000, max_cooldown_ms: 60_000 }), cooldowns,
+    { write: (record) => { entries.push(record); } });
+  assert.equal((await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) })).status, 200);
+  assert.ok(cooldowns.blocked("relay-a/flaky", Date.now()) > 0);
+  slots.a = jsonResponder(200, { model: "ok" });
+  const second = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) });
   assert.equal(second.status, 200);
+  assert.equal(flakyCalls, 1, "the cooled candidate was not called again");
+  assert.equal(entries.length, 2);
+  const first = entries[0]!;
+  assert.deepEqual(first.tries.map((item) => item.model), ["flaky", "ok"]);
+  assert.equal(first.tries[0]!.status, 503);
+  assert.equal(first.tries[0]!.cooldownMs, 60_000);
+  assert.equal(first.tries[0]!.tokensApiRequestId, "oneapi-trigger-1");
+  const skipped = entries[1]!.tries[0]!;
+  assert.equal(skipped.skipped, "cooldown");
+  assert.equal(skipped.cooldownTriggerRequestId, "oneapi-trigger-1");
+  assert.equal(skipped.tokensApiRequestId, undefined, "a skipped candidate never reached an upstream");
+  assert.equal(entries[1]!.tries[1]!.model, "ok");
   await gateway.close();
 });
 
@@ -364,11 +415,42 @@ test("unknown paths 404 and wrong methods 405", async () => {
   await gateway.close();
 });
 
-test("a transport failure against every candidate synthesizes 502 without hanging sockets", async () => {
-  const gateway = await startGateway(registryYaml());
-  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "broken-only" }) });
+test("a transport failure synthesizes 502 without fallback or cooldown", async () => {
+  const cooldowns = new Cooldowns();
+  const entries: ModelRequestLogRecord[] = [];
+  relayRequests.a.length = 0;
+  slots.a = jsonResponder(200, { model: "ok" });
+  const gateway = await startGateway(registryYaml(), cooldowns, { write: (record) => { entries.push(record); } });
+  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "primary" }) });
   assert.equal(response.status, 502);
   assert.equal(((await response.json()) as { error: { code: string } }).error.code, "upstream_unavailable");
+  assert.equal(relayRequests.a.length, 0, "a transport failure does not fall back to the next model");
+  assert.equal(entries[0]!.tries.length, 1);
+  assert.match(entries[0]!.tries[0]!.error ?? "", /ECONNREFUSED|ECONNRESET|EACCES|ECONNREFUSED/);
+  assert.equal(cooldowns.blocked("relay-broken/heavy", Date.now()), 0, "a transport failure does not cool the model down");
+  await gateway.close();
+});
+
+test("a first-byte timeout answers synthesized 504 without fallback or cooldown", async () => {
+  const cooldowns = new Cooldowns();
+  const entries: ModelRequestLogRecord[] = [];
+  slots.a = (_request, response) => {
+    const timer = setTimeout(() => {
+      if (!response.destroyed && !response.writableEnded) {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end("{}");
+      }
+    }, 5_000);
+    timer.unref();
+  };
+  const gateway = await startGateway(registryYaml({ first_byte_timeout_ms: 60 }), cooldowns,
+    { write: (record) => { entries.push(record); } });
+  const response = await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) });
+  assert.equal(response.status, 504);
+  assert.equal(((await response.json()) as { error: { code: string } }).error.code, "upstream_timeout");
+  assert.equal(entries[0]!.tries.length, 1, "a timeout does not fall back to the next model");
+  assert.equal(entries[0]!.tries[0]!.error, "timeout");
+  assert.equal(cooldowns.blocked("relay-a/flaky", Date.now()), 0, "a timeout does not cool the model down");
   await gateway.close();
 });
 
@@ -391,18 +473,13 @@ test("client disconnect mid-stream destroys the upstream and does not break late
   await gateway.close();
 });
 
-test("retry classification table", () => {
-  assert.equal(isRetryableStatus(503), true);
-  assert.equal(isRetryableStatus(429), true);
-  assert.equal(isRetryableStatus(529), true);
-  assert.equal(isRetryableStatus(400, "No Available Channel"), true);
-  assert.equal(isRetryableStatus(404, "{\"error\":\"model_not_found\"}"), true);
-  assert.equal(isRetryableStatus(400, "暂无可用渠道"), true);
-  assert.equal(isRetryableStatus(400, "insufficient quota"), true);
-  assert.equal(isRetryableStatus(400, "This model may not be valid"), false);
-  assert.equal(isRetryableStatus(400, "context length exceeded"), false);
-  assert.equal(isRetryableStatus(401), false);
-  assert.equal(isRetryableStatus(302), false);
+test("retry classification is status-only (response bodies are never inspected)", () => {
+  for (const status of [408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]) {
+    assert.equal(isRetryableStatus(status), true, String(status));
+  }
+  for (const status of [400, 401, 403, 404, 413, 422, 302]) {
+    assert.equal(isRetryableStatus(status), false, String(status));
+  }
   assert.equal(retryAfterMs("2", Date.now(), 300_000), 2000);
   assert.equal(retryAfterMs(String(60 * 60), Date.now(), 300_000), 300_000);
   assert.equal(retryAfterMs(undefined, Date.now(), 300_000), undefined);
@@ -523,4 +600,201 @@ test("a normally completed request is not logged as client-aborted", async () =>
   for (const entry of served) assert.equal(entry.clientAborted, false, `completed ${entry.stream ? "sse" : "json"} 200 must not report clientAborted`);
   server.close();
   server.closeAllConnections();
+});
+
+test("attribution priority: explicit bridge header > Codex metadata > thread/session id > Claude native", () => {
+  assert.deepEqual(
+    parseAttribution({ "x-agent-bridge-session": "bridge-1", "x-codex-turn-metadata": JSON.stringify({ thread_id: "codex-1" }),
+      "thread-id": "t1", "session-id": "s1", "x-claude-code-session-id": "claude-1" }),
+    { sessionId: "bridge-1", attributionSource: "x-agent-bridge-session" });
+  assert.deepEqual(
+    parseAttribution({ "x-codex-turn-metadata": JSON.stringify({ thread_id: "codex-thread", session_id: "codex-session" }),
+      "thread-id": "t1", "session-id": "s1" }),
+    { sessionId: "codex-thread", attributionSource: "codex-turn-metadata" });
+  assert.deepEqual(
+    parseAttribution({ "x-codex-turn-metadata": JSON.stringify({ session_id: "codex-session" }), "thread-id": "t1" }),
+    { sessionId: "codex-session", attributionSource: "codex-turn-metadata" });
+  assert.deepEqual(
+    parseAttribution({ "x-codex-turn-metadata": "not-json", "thread-id": "t1", "session-id": "s1" }),
+    { sessionId: "t1", attributionSource: "thread-id" });
+  assert.deepEqual(
+    parseAttribution({ "x-codex-turn-metadata": JSON.stringify({ thread_id: "  " }), "session-id": "s1" }),
+    { sessionId: "s1", attributionSource: "session-id" });
+  assert.deepEqual(
+    parseAttribution({ "session-id": "s1", "x-claude-code-session-id": "claude-1" }),
+    { sessionId: "s1", attributionSource: "session-id" });
+  assert.deepEqual(
+    parseAttribution({ "x-claude-code-session-id": "claude-uuid" }),
+    { nativeSessionId: "claude-uuid", attributionSource: "claude-session-id" });
+  assert.deepEqual(parseAttribution({}), {});
+});
+
+test("internal attribution headers are parsed but never forwarded upstream", async () => {
+  relayRequests.a.length = 0;
+  slots.a = jsonResponder(200, { model: "ok" });
+  const entries: ModelRequestLogRecord[] = [];
+  const gateway = await startGateway(registryYaml(), new Cooldowns(), { write: (record) => { entries.push(record); } });
+  const response = await gateway.request("/v1/responses", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-agent-bridge-session": "sess-explicit",
+      "x-agent-bridge-internal": "must-not-leave",
+      "x-codex-turn-metadata": JSON.stringify({ thread_id: "codex-thread" }),
+      "x-other": "kept",
+    },
+    body: JSON.stringify({ model: "simple", messages: [] }),
+  });
+  assert.equal(response.status, 200);
+  const relay = relayRequests.a.at(-1)!;
+  assert.equal(relay.headers["x-agent-bridge-session"], undefined);
+  assert.equal(relay.headers["x-agent-bridge-internal"], undefined, "every x-agent-bridge-* header is stripped");
+  assert.equal(relay.headers["x-other"], "kept");
+  assert.equal(relay.headers["x-codex-turn-metadata"], JSON.stringify({ thread_id: "codex-thread" }));
+  assert.equal(entries[0]!.sessionId, "sess-explicit");
+  assert.equal(entries[0]!.nativeSessionId, null);
+  assert.equal(entries[0]!.attributionSource, "x-agent-bridge-session");
+  await gateway.close();
+});
+
+test("X-Oneapi-Request-Id is captured on success and error responses, case-insensitively", async () => {
+  const entries: ModelRequestLogRecord[] = [];
+  let fail = true;
+  slots.a = (request, response, attempt) => {
+    const model = servedModelOf(request);
+    if (model === "flaky" && fail) {
+      fail = false;
+      return jsonResponder(503, { error: { message: "down" } }, { "x-oneapi-request-id": "oneapi-err-9" })(request, response, attempt);
+    }
+    return jsonResponder(200, { model }, { "X-Oneapi-Request-Id": "oneapi-ok-10" })(request, response, attempt);
+  };
+  const gateway = await startGateway(registryYaml({ cooldown_ms: 60_000, max_cooldown_ms: 60_000 }), new Cooldowns(),
+    { write: (record) => { entries.push(record); } });
+  assert.equal((await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "ladder" }) })).status, 200);
+  const record = entries[0]!;
+  assert.equal(record.tries[0]!.tokensApiRequestId, "oneapi-err-9");
+  assert.equal(record.tries[1]!.tokensApiRequestId, "oneapi-ok-10");
+  // A later response without the header omits the field instead of writing null/empty.
+  slots.a = jsonResponder(200, { model: "ok" });
+  assert.equal((await gateway.request("/v1/responses", { method: "POST", body: JSON.stringify({ model: "simple" }) })).status, 200);
+  assert.equal("tokensApiRequestId" in entries[1]!.tries[0]!, false);
+  await gateway.close();
+});
+
+test("MODEL_GATEWAY_REQUEST_LOG appends one metadata-only JSONL line per model request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gateway-log-"));
+  const file = join(dir, "requests.jsonl");
+  const requestLog = new RequestLog(file, { warn() {} });
+  slots.a = jsonResponder(200, { model: "ok" }, { "X-Oneapi-Request-Id": "oneapi-ok-77" });
+  const gateway = await startGateway(registryYaml(), new Cooldowns(), requestLog);
+  try {
+    assert.equal((await fetch(`${gateway.base}/health`)).status, 200);
+    assert.equal((await gateway.request("/v1/models")).status, 200);
+    const response = await gateway.request("/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${GATEWAY_KEY}`,
+        accept: "text/event-stream",
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: "thread-log" }),
+      },
+      body: JSON.stringify({ model: "simple", messages: [{ role: "user", content: "TOP-SECRET-PROMPT" }] }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    await gateway.close();
+    await requestLog.close();
+    const raw = readFileSync(file, "utf8");
+    const lines = raw.trim().split("\n");
+    assert.equal(lines.length, 1, "/health and /v1/models are not logged; the model request is one line");
+    const record = JSON.parse(lines[0]!) as ModelRequestLogRecord;
+    assert.equal(record.sessionId, "thread-log");
+    assert.equal(record.nativeSessionId, null);
+    assert.equal(record.attributionSource, "codex-turn-metadata");
+    assert.equal(record.endpoint, "/v1/responses");
+    assert.equal(record.protocol, "responses");
+    assert.equal(record.requestedModel, "simple");
+    assert.equal(record.servedProvider, "relay-a");
+    assert.equal(record.servedModel, "ok");
+    assert.equal(record.finalStatus, 200);
+    assert.equal(record.stream, true);
+    assert.equal(record.clientAborted, false);
+    assert.equal(typeof record.startedAt, "number");
+    assert.equal(typeof record.finishedAt, "number");
+    assert.equal(record.totalMs, record.finishedAt - record.startedAt);
+    assert.equal(record.tries.length, 1);
+    assert.equal(record.tries[0]!.status, 200);
+    assert.equal(record.tries[0]!.tokensApiRequestId, "oneapi-ok-77");
+    for (const forbidden of ["TOP-SECRET-PROMPT", GATEWAY_KEY, "sk-fake-a", "authorization", "Authorization"]) {
+      assert.ok(!raw.includes(forbidden), `request log must not contain ${forbidden}`);
+    }
+  } finally {
+    await gateway.close();
+    await requestLog.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a stream writes its single final record after the client finishes or aborts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gateway-log-stream-"));
+  const file = join(dir, "requests.jsonl");
+  const requestLog = new RequestLog(file, { warn() {} });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  slots.a = (_request, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write("data: one\n\n");
+    void gate.then(() => { if (!response.writableEnded) response.end("data: done\n\n"); });
+  };
+  const gateway = await startGateway(registryYaml(), new Cooldowns(), requestLog);
+  try {
+    const response = await gateway.request("/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "simple", stream: true }),
+    });
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    assert.match(new TextDecoder().decode(first.value), /data: one/);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(readFileSync(file, "utf8").trim(), "", "no record is written while the stream is still open");
+    release();
+    let rest = "";
+    for (;;) { const part = await reader.read(); if (part.done) break; rest += new TextDecoder().decode(part.value); }
+    assert.match(rest, /data: done/);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const completed = readFileSync(file, "utf8").trim().split("\n");
+    assert.equal(completed.length, 1);
+    const record = JSON.parse(completed[0]!) as ModelRequestLogRecord;
+    assert.equal(record.stream, true);
+    assert.equal(record.clientAborted, false);
+    assert.equal(record.finalStatus, 200);
+
+    // Aborted stream: still exactly one final line, now marked clientAborted.
+    slots.a = (_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write("data: one\n\n");
+      const timer = setInterval(() => { if (!response.writableEnded) response.write("data: tick\n\n"); }, 50);
+      timer.unref();
+      response.on("close", () => clearInterval(timer));
+    };
+    const abortedResponse = await gateway.request("/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "simple", stream: true }),
+    });
+    const abortedReader = abortedResponse.body!.getReader();
+    await abortedReader.read();
+    await abortedReader.cancel().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const lines = readFileSync(file, "utf8").trim().split("\n");
+    assert.equal(lines.length, 2, "each stream request still writes one line");
+    const aborted = JSON.parse(lines[1]!) as ModelRequestLogRecord;
+    assert.equal(aborted.stream, true);
+    assert.equal(aborted.clientAborted, true);
+    assert.equal(aborted.finalStatus, 200);
+  } finally {
+    release();
+    await gateway.close();
+    await requestLog.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

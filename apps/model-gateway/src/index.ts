@@ -5,6 +5,7 @@
 import pino from "pino";
 import { gatewayConfig } from "./config.js";
 import { createGatewayServer } from "./server.js";
+import { RequestLog } from "./request-log.js";
 import { UpstreamKeys } from "./upstream-keys.js";
 import { watchRegistryFile } from "@agent-bridge/model-registry";
 
@@ -22,16 +23,19 @@ if (!watcher.current()) {
   process.exit(1);
 }
 
+const requestLog = new RequestLog(config.requestLogPath, log);
 const server = createGatewayServer({
   registry: () => watcher.current()?.registry,
   key: config.key,
   keys: new UpstreamKeys(config.openbao),
   log,
   version: config.version,
+  requestLog,
 });
 
 server.listen(config.port, config.host, () => {
-  log.info({ host: config.host, port: config.port, version: config.version, anonymous: !config.key }, "model gateway listening");
+  log.info({ host: config.host, port: config.port, version: config.version, anonymous: !config.key,
+    requestLog: config.requestLogPath ?? null }, "model gateway listening");
 });
 
 let stopping = false;
@@ -43,12 +47,13 @@ const stop = (signal: string): void => {
   server.close();
   server.closeIdleConnections();
   // Give active streams a short grace inside systemd's TimeoutStopSec, then hard-close.
+  const exit = (): void => { void requestLog.close().finally(() => process.exit(0)); };
   const timer = setTimeout(() => {
     server.closeAllConnections();
-    process.exit(0);
+    exit();
   }, 10_000);
   timer.unref();
-  server.on("close", () => process.exit(0));
+  server.on("close", exit);
 };
 process.on("SIGTERM", () => stop("SIGTERM"));
 process.on("SIGINT", () => stop("SIGINT"));

@@ -22,6 +22,8 @@ import { deriveProjectIdentity } from "../path-utils.js";
 const log = pino({ name: "pi-adapter" });
 /** pi has no MCP client; this extension gives it the Control Plane's memory and bridge tools. */
 const MCP_EXTENSION = fileURLToPath(new URL("../../pi-extension/agent-bridge-mcp.ts", import.meta.url));
+/** Always loaded: adds X-Agent-Bridge-Session (from AGENT_BRIDGE_SESSION_ID) so the gateway attributes usage. */
+const ATTRIBUTION_EXTENSION = fileURLToPath(new URL("../../pi-extension/agent-bridge-attribution.ts", import.meta.url));
 const LOG_LIMIT = 2_000;
 const INIT_TIMEOUT_MS = 60_000;
 const PI_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -205,6 +207,8 @@ export class PiAdapter implements AgentAdapter {
     // pi keeps no system prompt in its session file, so every launch appends core memory again.
     const memory = await this.options.memoryBootstrap?.(cwd, memoryScope);
     args.push("--append-system-prompt", withSessionId(memory, sessionId));
+    // Session attribution is independent of MCP/tools: load it for every pi session.
+    if (existsSync(ATTRIBUTION_EXTENSION)) args.push("--extension", ATTRIBUTION_EXTENSION);
     const mcp = Boolean(this.options.controlUrl && process.env.AGENT_TOKEN && existsSync(MCP_EXTENSION));
     if (mcp) args.push("--extension", MCP_EXTENSION);
     if (prompt) {

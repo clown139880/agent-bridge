@@ -10,7 +10,9 @@ import type { RegistryProtocol, ModelRegistry } from "@agent-bridge/model-regist
 import { authorize, type ClientKeySource } from "./auth.js";
 import { Cooldowns } from "./cooldown.js";
 import { badRequest, errorBody, methodNotAllowed, modelNotFoundError, notFound, payloadTooLarge, unauthorizedError } from "./errors.js";
+import { parseAttribution } from "./attribution.js";
 import { serveModelRequest } from "./proxy.js";
+import type { ModelRequestLogRecord, RequestLogSink } from "./request-log.js";
 import type { UpstreamKeys } from "./upstream-keys.js";
 
 export interface GatewaySettings {
@@ -24,6 +26,8 @@ export interface GatewaySettings {
   cooldowns?: Cooldowns;
   httpAgent?: http.Agent;
   httpsAgent?: https.Agent;
+  /** Optional JSONL metadata log (MODEL_GATEWAY_REQUEST_LOG); absent = no file. */
+  requestLog?: RequestLogSink;
 }
 
 interface Endpoint {
@@ -215,6 +219,8 @@ async function handle(
   }
 
   const log = { info: (obj: object, msg?: string) => settings.log.info({ requestId, ...obj }, msg), warn: (obj: object, msg?: string) => settings.log.warn({ requestId, ...obj }, msg), error: (obj: object, msg?: string) => settings.log.error({ requestId, ...obj }, msg) };
+  const attribution = parseAttribution(request.headers);
+  const stream = request.headers.accept?.toString().includes("event-stream") || Boolean(body.stream);
   const outcome = await serveModelRequest(
     { registry, protocol: endpoint.protocol, pathSuffix: endpoint.pathSuffix, body, keys: settings.keys, cooldowns, httpAgent, httpsAgent, log },
     request,
@@ -225,18 +231,60 @@ async function handle(
     sendJson(response, 404, errorBody(endpoint.protocol, modelNotFoundError(String(body.model))));
     outcome.finalStatus = 404;
   }
-  // Metadata-only request log: never the body, prompts, or any key material.
-  settings.log.info({
+  // A stream settles long after serveModelRequest returns: wait for the client response to
+  // finish/close so the log line records the final status, abort flag and total duration.
+  let clientAborted = outcome.clientAborted === true;
+  if (outcome.settlement) {
+    const settled = await outcome.settlement;
+    clientAborted = settled.clientAborted;
+    if (settled.error) {
+      const lastAttempt = outcome.tries[outcome.tries.length - 1];
+      if (lastAttempt && !lastAttempt.error) lastAttempt.error = settled.error;
+    }
+  } else {
+    await responseSettled(response);
+  }
+  const finishedAt = Date.now();
+  // Metadata-only request log: never the body, prompts, authorization or any key material.
+  const record: ModelRequestLogRecord = {
     requestId,
+    startedAt: started,
+    finishedAt,
     endpoint: path,
     protocol: endpoint.protocol,
-    requestedModel: body.model,
-    servedProvider: outcome.servedProvider,
-    servedModel: outcome.servedModel,
+    requestedModel: String(body.model),
+    sessionId: attribution.sessionId ?? null,
+    nativeSessionId: attribution.nativeSessionId ?? null,
+    attributionSource: attribution.attributionSource ?? null,
+    servedProvider: outcome.servedProvider ?? null,
+    servedModel: outcome.servedModel ?? null,
+    finalStatus: outcome.finalStatus ?? null,
+    stream,
+    clientAborted,
+    totalMs: finishedAt - started,
     tries: outcome.tries,
-    finalStatus: outcome.finalStatus,
-    totalMs: Date.now() - started,
-    stream: request.headers.accept?.toString().includes("event-stream") || Boolean(body.stream),
-    clientAborted: outcome.clientAborted,
-  }, "model gateway request");
+  };
+  if (settings.requestLog) {
+    try { settings.requestLog.write(record); } catch (error) {
+      settings.log.warn({ error: error instanceof Error ? error.message : String(error) }, "model gateway request log write failed");
+    }
+  }
+  settings.log.info({ ...record }, "model gateway request");
+}
+
+/** Resolves when a response has been handed off or its client vanished (guards against a stuck handler). */
+function responseSettled(response: http.ServerResponse): Promise<void> {
+  if (response.writableFinished || response.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, 60_000);
+    timer.unref();
+    function done(): void {
+      clearTimeout(timer);
+      response.off("finish", done);
+      response.off("close", done);
+      resolve();
+    }
+    response.once("finish", done);
+    response.once("close", done);
+  });
 }

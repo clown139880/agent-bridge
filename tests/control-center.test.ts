@@ -535,3 +535,77 @@ test("Enter sends from a hardware keyboard and adds a line from an on-screen one
   assert.equal(submitsOnEnter({ ...key, altKey: true }, false), false);
   assert.equal(submitsOnEnter({ ...key, key: "a", code: "KeyA" }, false), false);
 });
+
+test("the model usage panel shows honest sync states and metadata without misleading zeros", async () => {
+  const { createElement, renderToStaticMarkup } = await import("../apps/control-center/test/render.js");
+  const { ModelUsageView } = await import("../apps/control-center/src/model-usage.js");
+  const render = (props: { data?: unknown; error?: string }) => renderToStaticMarkup(createElement(ModelUsageView as never, props as never));
+  const totals = { inputTokens: 14, promptTokens: 10, completionTokens: 7, cacheTokens: 1, quota: 12, consumptionLogs: 2, errorLogs: 0 };
+  const baseSummary = {
+    requestCount: 2, servedCount: 1, failedCount: 1, clientAbortedCount: 0, fallbackCount: 1, cooldownSkipCount: 1,
+    actualModels: [{ provider: "relay-a", model: "ok", count: 1 }],
+    requestedModels: [{ model: "primary", count: 2 }],
+  };
+  const data = (usage: Record<string, unknown>, requests: unknown[]) => ({
+    sessionId: "s",
+    summary: { ...baseSummary, usage: { counts: { pending: 0, partial: 0, done: 0, unavailable: 0 }, backfillEnabled: true, resolvedRequests: 0, totals, ...usage } },
+    requests,
+  });
+
+  assert.match(render({}), /正在读取/);
+  assert.match(render({ error: "加载失败" }), /加载失败/);
+  const empty = {
+    sessionId: "s",
+    summary: { requestCount: 0, servedCount: 0, failedCount: 0, clientAbortedCount: 0, fallbackCount: 0, cooldownSkipCount: 0,
+      actualModels: [], requestedModels: [],
+      usage: { status: "none", counts: { pending: 0, partial: 0, done: 0, unavailable: 0 }, backfillEnabled: false, resolvedRequests: 0, totals } },
+    requests: [],
+  };
+  assert.match(render({ data: empty }), /暂无模型请求/);
+
+  const pending = render({ data: data({ status: "pending", resolvedRequests: 0 }, []) });
+  assert.match(pending, /同步中/);
+  assert.doesNotMatch(pending, /输入 0|quota 0/, "a pending summary must not print zero totals as if they were synced");
+
+  const unavailable = render({ data: data({ status: "unavailable", resolvedRequests: 0 }, []) });
+  assert.match(unavailable, /暂无计费记录/);
+  assert.doesNotMatch(unavailable, /输入 0|quota 0/);
+
+  const notConfigured = render({ data: data({ status: "pending", backfillEnabled: false, resolvedRequests: 0 }, []) });
+  assert.match(notConfigured, /未配置计费同步/);
+
+  const withLogs = render({
+    data: data({ status: "done", resolvedRequests: 2 }, [
+      {
+        requestId: "req-1", endpoint: "/v1/responses", attributionSource: "x-agent-bridge-session", requestedModel: "primary",
+        servedProvider: "relay-a", servedModel: "ok", finalStatus: 200, stream: false, clientAborted: false,
+        startedAt: 1000, finishedAt: 1100, totalMs: 100, fallback: true,
+        attempts: [
+          { provider: "relay-a", model: "flaky", status: 503, ms: 5, cooldownMs: 40000, tokensApiRequestId: "oneapi-1" },
+          { provider: "relay-a", model: "ok", status: 200, ms: 10, tokensApiRequestId: "oneapi-2" },
+        ],
+        usage: { status: "done", attempts: 1, fetchedAt: 2000, totals, logs: [], missing: [] },
+      },
+      {
+        requestId: "req-2", endpoint: "/v1/responses", attributionSource: "codex-turn-metadata", requestedModel: "primary",
+        servedProvider: "relay-a", servedModel: "ok", finalStatus: 200, stream: false, clientAborted: false,
+        startedAt: 2000, finishedAt: 2010, totalMs: 10, fallback: false,
+        attempts: [
+          { provider: "relay-a", model: "flaky", skipped: "cooldown", cooldownTriggerRequestId: "oneapi-1" },
+          { provider: "relay-a", model: "ok", status: 200, ms: 3 },
+        ],
+        usage: { status: "done", attempts: 1, fetchedAt: 2000, totals: null, logs: [], missing: [] },
+      },
+    ]),
+  });
+  assert.match(withLogs, /模型与用量/);
+  assert.match(withLogs, /2 次请求/);
+  assert.match(withLogs, /已同步/);
+  assert.match(withLogs, /fallback/);
+  assert.match(withLogs, /冷却跳过/);
+  assert.match(withLogs, /触发请求 oneapi-1/);
+  assert.match(withLogs, /TokensAPI oneapi-2/);
+  assert.match(withLogs, /primary → ok/);
+  assert.match(withLogs, /输入 14/);
+  assert.match(withLogs, /quota 12/);
+});

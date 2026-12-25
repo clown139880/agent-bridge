@@ -288,3 +288,27 @@ details > summary.list-group { cursor: pointer; }
 .target-option input { flex: none; width: 18px; height: 18px; min-height: 0; margin: 0; padding: 0; accent-color: var(--accent); }
 .target-option span:last-child { flex: 1; }
 .hook-url { margin: 4px 0; font: .78rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }
+/* Session-level model gateway usage (ModelUsagePanel). Reuses the page palette and type scale. */
+.model-usage { margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--soft); font-size: .78rem; }
+.model-usage-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.model-usage-head strong { font-size: .82rem; }
+.model-usage-summary { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; }
+.model-usage-summary span { white-space: nowrap; }
+.model-usage-models { margin: 6px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.model-usage-state { padding: 1px 8px; border-radius: 999px; font-size: .68rem; color: var(--warning); background: color-mix(in srgb, var(--warning) 14%, transparent); }
+.model-usage-state.done { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.model-usage-state.unavailable, .model-usage-state.none { color: var(--muted); background: color-mix(in srgb, var(--muted) 14%, transparent); }
+.model-requests { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; max-height: 300px; overflow: auto; }
+.model-request { border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; background: var(--surface); }
+.model-request-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.model-request-model { font-weight: 600; overflow-wrap: anywhere; }
+.model-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 2px; }
+.model-badge { padding: 0 6px; border-radius: 999px; font-size: .66rem; color: var(--warning); border: 1px solid currentColor; }
+.model-badge.quiet { color: var(--muted); }
+.model-badge.warn { color: var(--danger); }
+.model-attempts { margin: 4px 0 0; padding-left: 18px; color: var(--muted); }
+.model-attempts li { margin: 1px 0; }
+.model-attempt-target { color: var(--ink); }
+.model-error { color: var(--danger); margin-left: 6px; }
+.model-request-usage { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; overflow-wrap: anywhere; }
+.model-error-line { margin: 4px 0 0; color: var(--danger); overflow-wrap: anywhere; }

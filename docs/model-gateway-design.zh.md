@@ -1,6 +1,6 @@
 # 设计：中央模型网关与多端模型配置
 
-状态（2026-12-25）：Phase 1+2 已实现并部署（0.7.120）。相关文档：
+状态（2026-12-26）：Phase 1+2 已实现并部署（0.7.120）；会话级观测（归属、请求日志、Control Plane 汇入、TokensAPI 用量回填、只读 API 与控制中心面板）在 0.7.123 实现。相关文档：
 [secrets-design.zh.md](secrets-design.zh.md)、[tool-hub-design.zh.md](tool-hub-design.zh.md)、[todo.zh.md](todo.zh.md)、[approval-permissions.zh.md](approval-permissions.zh.md)。
 
 ## 1. 目标
@@ -21,7 +21,9 @@ v1 范围：Codex（Responses）、Claude（Anthropic Messages）、Pi（OpenAI 
 - 不把网关塞进 Control Plane 主进程；不采用“每个 Bridge 一个本机网关”。
 - 不做账号池、计费、提示词审计、内容改写、响应解析。
 - 不在响应已开始流式返回后重试（此时已无法对 agent 透明）；这种失败按流中断处理。
-- 不做控制中心 UI；v1 的切换入口是私有仓库中的路由表文件（热加载）。控制中心/Matrix 命令可在后续加。
+- 不做独立的模型管理页面或实时推送；只在现有 Control Center 会话视图里加一个只读的「模型与用量」区域（打开会话与定时轮询时刷新）。路由表切换入口仍是私有仓库中的路由表文件（热加载）。
+- v1 只做会话级归属，不做 turn/消息级归属；不改 Codex app-server、Claude adapter 注入头；不改 TokensAPI。
+- 不做独立数据库或独立页面：请求元数据与用量回填写入现有 `control-plane.sqlite`，不写 session 事件流、不触发前端 SSE 刷新。
 - 不改 Grok 的配置，不做离线自动直连旧 provider 的降级链。
 
 ## 3. 总体结构
@@ -155,6 +157,7 @@ agents:
 | `MODEL_GATEWAY_KEY` / `MODEL_GATEWAY_KEY_FILE` | 本地网关访问 key；两者都设时文件优先。文件每 5 秒或每请求重读，便于轮换，权限要求 0600。都未设时拒绝启动（测试可用 `MODEL_GATEWAY_ALLOW_ANON=true` 仅监听 127.0.0.1） |
 | `OPENBAO_ADDR`、`OPENBAO_TOKEN_FILE`、`OPENBAO_KV_MOUNT` | `key_ref: openbao:...` 使用；令牌文件可复用 Control Plane 的 `SecretStore` 逻辑（建议把 `SecretStore` 抽到 `packages/secrets`，或在新包内提供等价的最小 KV v2 只读客户端）；读失败按该候选失败处理 |
 | `MODEL_GATEWAY_VERSION` | 可选，日志/健康信息用，缺省读自身 package.json |
+| `MODEL_GATEWAY_REQUEST_LOG` | 可选，JSONL 请求元数据日志的追加写入路径（§5.7）。未设置则不写文件；不记录请求体、prompt、响应体、`Authorization` 或任何 key |
 
 ### 5.2 端点与鉴权
 
@@ -167,32 +170,35 @@ agents:
 ### 5.3 请求处理流程
 
 1. 读取请求体（上限 `max_body_bytes`，超限 413；非 JSON 或顶层非对象 400；`model` 非空字符串，否则 400）。
-2. 解析候选链（§4.1）。每个候选记录 `provider`、`model`。
+2. 解析候选链（§4.1）与会话归属（§5.6）。每个候选记录 `provider`、`model`。
 3. 逐个候尝试（先跳过处于冷却中的候选；若**所有**候选都在冷却，则仍按原顺序全部尝试一遍，即 fail-open，避免永久卡死）：
    - 上游 URL = `provider.base_url`（去末尾 `/`）+ 当前协议对应路径（`/v1/responses` 等；`count_tokens` 用 `/v1/messages/count_tokens`）。
    - 请求体：在原 JSON 上把顶层 `model` 改为候选的 `model` 后重新序列化（不要改动其他字段的语义；数字/布尔/嵌套结构保持不变）。原始 body 只解析一次；大小上限内保存改写后的字节。
-   - 请求头：不要透传客户端的 `authorization`、`x-api-key`、`host`、`content-length`、`connection`、`keep-alive`、`transfer-encoding`、`upgrade`、`proxy-*`、`te`、`trailer`、`accept-encoding`。保留协议相关头：`content-type`、`accept`、`user-agent`、`anthropic-version`、`anthropic-beta`、`openai-*`、`x-stainless-*` 及其他非 hop-by-hop 头（可维护 hop-by-hop 黑名单，其余透传）。写入 `content-length`（改写后的 body 长度）。上游认证按 `provider.auth` 设置：`bearer` → `Authorization: Bearer <key>`；`x-api-key` → `x-api-key: <key>`；`none` → 不设。
+   - 请求头：不要透传客户端的 `authorization`、`x-api-key`、`host`、`content-length`、`connection`、`keep-alive`、`transfer-encoding`、`upgrade`、`proxy-*`、`te`、`trailer`、`accept-encoding`，并**剥离所有内部归属头 `x-agent-bridge-*`**。保留协议相关头：`content-type`、`accept`、`user-agent`、`anthropic-version`、`anthropic-beta`、`openai-*`、`x-stainless-*` 及其他非 hop-by-hop 头（可维护 hop-by-hop 黑名单，其余透传）。写入 `content-length`（改写后的 body 长度）。上游认证按 `provider.auth` 设置：`bearer` → `Authorization: Bearer <key>`；`x-api-key` → `x-api-key: <key>`；`none` → 不设。
    - 用 `http.request`/`https.request`，连接复用 `KeepAlive` agent（`maxSockets` 不设死限或设足够大，如 1024；`keepAliveMsecs: 30000`）。
-   - 等待上游响应头，超时 `first_byte_timeout_ms`（可被单候选项覆盖，v1 用 defaults 即可）。在此之前失败（连接错误、DNS、TLS、超时）或上游返回非 2xx：读取有限错误体（最多 1 MiB，超限截断并销毁上游连接），判断是否可重试。
+   - 等待上游响应头，超时 `first_byte_timeout_ms`（可被单候选项覆盖，v1 用 defaults 即可）。收到任何上游响应（成功或错误）时捕获 `X-Oneapi-Request-Id` 响应头（大小写不敏感）写入该次 attempt 的 `tokensApiRequestId`，没有则省略。
+   - 上游返回非 2xx：读取有限错误体（最多 1 MiB，超限截断并销毁上游连接），**只按 HTTP 状态码**判断是否可重试（§5.4）；不再检查响应体关键字。
+   - **连接错误 / DNS / TLS / 首字节超时**：没有上游状态码，不 fallback 到其它模型、不写模型冷却，直接返回合成的 502（超时 504）协议错误。
    - **2xx**：先把状态码、状态文本、响应头（去掉 hop-by-hop 头；保留 `content-type`、`content-length`、`content-encoding`、`x-request-id` 等端到端头）写给客户端，然后 `upstreamRes.pipe(clientRes)` 并处理背压；监听客户端断开并销毁上游请求/响应。只有收到响应头且为 2xx 才清空该候选冷却并记为成功。若流中途断开/超时，不能重试，直接结束/销毁客户端连接并记日志。客户端提前断开不计上游失败、不触发冷却。
-   - **非 2xx 且不可重试**，或**已是最后一个候选**：把上游状态、必要的端到端头和错误体返回给客户端（最后一个候选失败时原样返回其错误，便于看到真实原因）；若是网络错误/超时导致的无上游响应，合成 502 或 504 错误（形状与协议一致）。不要把上游 key 或带 key 的 URL 写进响应或日志。
+   - **非 2xx 且不可重试**，或**已是最后一个候选**：把上游状态、必要的端到端头和错误体返回给客户端（最后一个候选失败时原样返回其错误，便于看到真实原因）。不要把上游 key 或带 key 的 URL 写进响应或日志。
 4. 流式与非流式一视同仁：不缓冲响应，不解析 SSE；非流式 JSON 也直接 pipe。
 
 ### 5.4 可重试判定、冷却与退避
 
-- **可重试**：
-  - 网络/DNS/连接超时/上游在响应头前断开；
-  - HTTP `408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529`；
-  - 其他状态（含 400/404）但响应体文本（小写）命中模型/渠道不可用模式，例如：`no available channel`、`暂无可用渠道`、`无可用渠道`、`model_not_found`、`model not found`、`does not exist`、`unsupported model`、`insufficient quota`、`quota exceeded`、`rate limit`、`overloaded`。模式表做成常量并单测覆盖；注意不要匹配普通参数校验错误（如 `context length`、`invalid_request_error`）。
-- **不可重试**：400/401/403/413/422 等一般参数/鉴权错误（未命中上述模式）、3xx、客户端取消、响应头已发出的任何错误。
+- **只有 TokensAPI 返回的错误响应（响应首字节发出前、非 2xx 且属于可重试上游错误）才触发 fallback 和 cooldown**；可重试只看 HTTP 状态：
+  `408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529`。
+  **响应体关键字不再参与判定**，400 即使写着 `No Available Channel` / `暂无可用渠道` / `insufficient quota` 也不重试。
+- **网络/连接错误、DNS、TLS、超时**：不 fallback、不写模型 cooldown，直接返回合成 502/504。
+- **不可重试**：其它非 2xx 状态（含 400/401/403/413/422 等）、3xx、客户端取消、响应头已发出的任何错误。
 - **冷却**：
   - 候选 key 为 `provider/model`（跨协议共享，简单优先；如需按协议区分可后续加）。
   - 可重试失败时 `failures++`，`cooldown = min(max_cooldown_ms, cooldown_ms * 2^(failures-1))`；若上游响应带 `Retry-After`（秒数或 HTTP-date），取 `max(上述值, Retry-After)` 但不超过 `max_cooldown_ms`。
-  - 记录 `unavailableUntil = now + cooldown`。冷却中的候选在正常请求中跳过，直接尝试下一级；成功一次（拿到 2xx 响应头）后清空 `failures` 和冷却。
+  - 记录 `unavailableUntil = now + cooldown`，并记录触发本次失败的 TokensAPI error request id（即该次响应头的 `X-Oneapi-Request-Id`，没有则省略）。冷却中的候选在正常请求中跳过，直接尝试下一级；成功一次（拿到 2xx 响应头）后清空 `failures` 和冷却。
+  - 被冷却跳过的尝试也写入请求记录：`skipped: "cooldown"`，并带 `cooldownTriggerRequestId`（该候选冷却条目记录的触发 id），便于在用量面板里把跳过与原始失败关联起来。
   - 所有候选都在冷却时按原顺序尝试（fail-open），成功则清空。
   - 内存状态，进程重启清空；不持久化。
-- 每次请求日志（JSON，经 pino）字段建议：
-  `requestId`（UUID）、`endpoint`、`protocol`、`requestedModel`、`servedProvider`/`servedModel`、`tries: [{provider, model, status?, ms, error?, skipped?}]`、`finalStatus`、`totalMs`、`stream`、`clientAborted`。**禁止**记录请求体、响应体、prompt、消息内容、`Authorization`/`x-api-key` 头、`key_ref` 值。
+- 每次请求日志（pino 与可选 JSONL，字段见 §5.7）：
+  `requestId`（UUID）、`startedAt`/`finishedAt`、`endpoint`、`protocol`、`requestedModel`、`sessionId`/`nativeSessionId`/`attributionSource`、`servedProvider`/`servedModel`、`tries: [{provider, model, status?, ms, error?, skipped?, cooldownMs?, cooldownTriggerRequestId?, tokensApiRequestId?}]`、`finalStatus`、`totalMs`、`stream`、`clientAborted`。**禁止**记录请求体、响应体、prompt、消息内容、`Authorization`/`x-api-key` 头、`key_ref` 值。
 - 优雅退出：SIGTERM 停止接收新连接，关闭空闲连接；有活跃流时可等待短暂宽限或直接关闭（systemd `TimeoutStopSec` 内完成）。
 
 ### 5.5 超时与 Node HTTP 细节
@@ -201,6 +207,43 @@ agents:
 - 上游请求/响应上设置 `setTimeout` 或独立的 idle timer；超时后 `destroy()` 并进入下一次尝试或返回错误。
 - 任何情况下正确清理定时器、监听器和 socket，防止并发压测时句柄泄漏。
 
+### 5.6 会话级归属（v1 不做 turn）
+
+只做会话级归属，不解析请求体、不猜、不建立 turn 归属。优先级如下（命中即止）：
+
+1. `X-Agent-Bridge-Session`：公共 Agent Bridge session id。Pi 由 Bridge 加载的小扩展 `apps/bridge/pi-extension/agent-bridge-attribution.ts` 在 `before_provider_headers` 注入（仅当 `AGENT_BRIDGE_SESSION_ID` 存在；没有则 no-op，不影响共享 `models.json`）。
+2. Codex 原生 `x-codex-turn-metadata`（JSON）：取 `thread_id`，没有则取 `session_id`，作为公共 session id。不改 Codex app-server/adapter。
+3. `thread-id` / `session-id`：作为公共 session id。
+4. Claude 原生 `x-claude-code-session-id`：记作 `nativeSessionId`（agent 原生 uuid），由 Control Plane 用 `sessions.native_session_id` 映射到公共 `sessionId`。不改 Claude adapter（Claude 原生头已存在）。
+
+记录 `attributionSource`（`x-agent-bridge-session` / `codex-turn-metadata` / `thread-id` / `session-id` / `claude-session-id`）。都未命中时 `sessionId` 为空，不猜测。内部归属头（`x-agent-bridge-*`）永不出站转发给上游。
+
+### 5.7 请求日志（JSONL）与 Control Plane 汇入
+
+- 网关：`MODEL_GATEWAY_REQUEST_LOG` 配置后向该文件追加 JSONL，每完成一个模型请求（不含 `/health`、`/v1/models`）写一行元数据；未配置不写文件。字段：`requestId`、`startedAt`、`finishedAt`（epoch ms）、`endpoint`、`protocol`、`requestedModel`、`sessionId`/`nativeSessionId`、`attributionSource`、`servedProvider`、`servedModel`、`finalStatus`、`stream`、`clientAborted`、`totalMs`、`tries`（每项含 `provider`、`model`、`status`、`ms`、`error?`、`skipped?`、`cooldownMs?`、`cooldownTriggerRequestId?`、`tokensApiRequestId?`）。**禁止**记录请求体、prompt、响应体、`Authorization`、key。
+- 追加写入不阻塞、不影响响应；流式请求在结束/中断后写最终记录（每条请求只写一行）。文件由部署配置决定路径，模板用 systemd `StateDirectory=agent-model-gateway` 保证可写，不在代码写死个人部署值。
+- Control Plane：后台增量 tail `MODEL_GATEWAY_REQUEST_LOG`（与网关同名 env；未配置或文件不存在则跳过）。读取 offset/inode 游标持久化在现有 `control-plane.sqlite` 的 `model_request_log_cursor` 表；处理文件轮转（inode 变化）与截断（size < offset）以及重启续读。逐行解析、按 `request_id` 幂等 upsert；坏行 warn 跳过。读取分块有上限，不阻塞事件循环。
+- 现有 SQLite 迁移新增 `model_requests` 表（不新建库/服务）：`request_id` 主键、`session_id` 可空、`native_session_id` 可空、`attribution_source`、`endpoint`、`requested_model`、`served_provider`、`served_model`、`final_status`、`client_aborted`、`stream`、`started_at`、`finished_at`、`total_ms`、`attempts_json`、`usage_json`、`usage_status`、`usage_attempts`、`usage_fetched_at`、`created_at`、`updated_at`；按 `(session_id, started_at)`、待回填状态 `(usage_status, updated_at)` 和未映射 native id 建索引。无 `turn_id`，不写 session 事件流、不产生 SSE 刷新。
+- 归属解析：公共 `sessionId` 直接使用；Claude `nativeSessionId` 先查 `sessions.native_session_id`，唯一命中则填 `session_id`；未找到或歧义（多个机器可能复用同一原生 id）则保留 `native_session_id`，后续周期（每次 tail）重试解析。
+
+### 5.8 TokensAPI 用量异步回填（不改 TokensAPI）
+
+- 可选配置（Control Plane，全部满足才启用；缺失则禁用、行保持 `pending`、不报错也不打密钥）：
+  `TOKENSAPI_LOGS_BASE_URL`、`TOKENSAPI_USER_ID`、`TOKENSAPI_ACCESS_TOKEN_FILE`（优先）或 `TOKENSAPI_ACCESS_TOKEN`。
+  可选节流/重试：`TOKENSAPI_LOGS_POLL_MS`、`TOKENSAPI_LOGS_TIMEOUT_MS`、`TOKENSAPI_LOGS_MAX_ATTEMPTS`、`TOKENSAPI_LOGS_RETRY_BASE_MS`、`TOKENSAPI_LOGS_RETRY_MAX_MS`。
+- 对每条 `model_requests` 记录，取所有 attempt 的 `tokensApiRequestId`（去重），异步调用 TokensAPI 现有用户日志接口
+  `GET /api/log/self?request_id=<id>&p=<page>&page_size=<n>`，请求头 `Authorization: Bearer <access token>` 与 `New-Api-User: <user id>`；按 `data.items` 分页（`total` / `page_size`），带超时。
+- 解析 new-api 响应：`type=2` 消费日志取 `input_tokens`/`prompt_tokens`/`completion_tokens`/`cache_tokens`/`quota`/`model_name` 以及 `other`（JSON 字符串或对象）里的 `upstream_model_name`、`requested_model`、`is_model_mapped`；`type=5` 错误日志取 `content`、`other.status_code`/`status`、`other.error_type`、`other.error_code`。聚合多 attempt 的日志写 `usage_json`（logs + totals + missing + reason/lastError + fetchedAt）。
+- 状态：`pending` →（部分查到）`partial` → 全部查到 `done`；所有 attempt 都没有 `tokensApiRequestId` 或达到最大尝试仍查不到任何日志 → `unavailable`（明确原因，不把 0 当成功显示）；部分查到但达到上限 → `partial` 并列出 `missing`。每次失败按指数退避重试，`usage_attempts` 计数，`usage_fetched_at` 记录最近一次尝试时间。
+- 查询、重试、超时全异步，不阻塞请求；密钥值不落库、不写日志、不出现在 API 响应。
+
+### 5.9 只读 API 与控制中心面板
+
+- `GET /api/v1/sessions/:id/model-usage`（沿用现有 `/api/v1` 鉴权与浏览器同源入口，session 不存在按现有规范返回 404 `session_not_found`；支持 `?limit=`，默认 20，最大 100）。返回：
+  - `summary`：请求数、成功/失败/客户端中断数、fallback 请求数（同一次请求里有多个真实 attempt）、冷却跳过次数、实际模型集合与次数、请求模型集合、用量同步状态（`none`/`pending`/`partial`/`done`/`unavailable` + 各状态计数 + `backfillEnabled` + `resolvedRequests`）和 tokens/cache/quota 合计。
+  - `requests`：最近若干条请求明细（requested/served、finalStatus、stream、clientAborted、耗时、`fallback`、每个 attempt 的状态/耗时/错误/skipped/冷却触发 requestId/tokensApiRequestId、usage 状态/日志明细/缺失 id）。不返回 key、prompt、请求体或响应体。
+- Control Center 在现有会话详情页加入「模型与用量」区域（不新建独立页面、不做实时推送）：打开会话即请求该 API，页面可见时每 ~12s 轮询，页面隐藏时暂停；要求诚实展示——用量尚未同步显示「同步中」，无可展示日志显示「暂无计费记录」，不显示误导性的 0 费用；quota 直接展示 TokensAPI 原始 quota，不自建价格表或汇率。DSH 插件不在本次范围（可复用同一 API）。
+
 ## 6. 路由表与控制面下发
 
 ### 6.1 环境变量（Control Plane）
@@ -208,6 +251,8 @@ agents:
 - `MODEL_REGISTRY`：路由表路径（与网关同一份文件）；未设置或文件不可读时，不启用配置下发。
 - `MODEL_GATEWAY_URL`：各机器访问网关的基地址（例如 `http://<control-plane-host>:8788`），用于写入 agent 配置；未设置时不启用下发。
 - `MODEL_GATEWAY_KEY_FILE` / `MODEL_GATEWAY_KEY`：本地网关 key（文件优先）；未提供时记 warn 并跳过下发（不要下发空 key）。
+- `MODEL_GATEWAY_REQUEST_LOG`（可选）：与网关同名，指向网关写的 JSONL；未设置则不 tail。`MODEL_GATEWAY_REQUEST_LOG_POLL_MS`（默认 2000）可调 tail 周期。
+- `TOKENSAPI_LOGS_BASE_URL`、`TOKENSAPI_USER_ID`、`TOKENSAPI_ACCESS_TOKEN_FILE` / `TOKENSAPI_ACCESS_TOKEN`（可选，全部满足才启用用量回填；缺省则行保持 `pending`）。相关节流 env 见 §5.8。
 
 ### 6.2 协议消息（`packages/protocol`）
 
@@ -365,7 +410,10 @@ http_headers = { Authorization = "Bearer <gatewayKey>" }
   - `tsc -b` 会编译新包/新应用（更新根 `tsconfig.json` references、根/应用 package.json 依赖与脚本；`pnpm install --frozen-lockfile` 由现有部署流程处理 lockfile）。
   - 安装 `agent-model-gateway.service`；仅当 `/etc/agent-bridge/model-gateway.env` 存在时启用并加入重启/健康检查（`curl 127.0.0.1:${MODEL_GATEWAY_PORT:-8788}/health`）；不存在时不启用、不影响现有部署。具体实现可把网关单元和健康检查作为可选项加入脚本，避免未配置的新部署失败。
   - HAL `.env` 增加 `MODEL_REGISTRY`、`MODEL_GATEWAY_URL`、`MODEL_GATEWAY_KEY_FILE`（这些不是密钥值；key 值放文件 `/etc/agent-bridge/model-gateway.key` 0600）。网关环境文件包含 `MODEL_REGISTRY`、`MODEL_GATEWAY_KEY_FILE`、`OPENBAO_ADDR`、`OPENBAO_TOKEN_FILE`（可先复用控制面令牌文件，后续按 secrets 设计发独立只读令牌）。
+- `agent-model-gateway.service` 设置 `StateDirectory=agent-model-gateway`（可写 `/var/lib/agent-model-gateway`）；需要请求日志时把 `MODEL_GATEWAY_REQUEST_LOG` 配到该目录下（例如 `.../requests.jsonl`），其它路径由部署方保证可写。Control Plane 的 `MODEL_GATEWAY_REQUEST_LOG` 配同一路径。
+- `.env.example` 与 `deploy/hal/model-gateway.env.example` 用通用占位给出 `MODEL_GATEWAY_REQUEST_LOG`、`TOKENSAPI_LOGS_BASE_URL`、`TOKENSAPI_ACCESS_TOKEN_FILE`、`TOKENSAPI_USER_ID`；不写个人部署值或密钥。
 - 版本号：改动 Control Plane、协议、Bridge 运行时代码，按 `AGENTS.md` 同时 bump 根 `package.json` 和 `apps/bridge/package.json`（Bridge 运行时代码变了，车队需要自更新）。新增独立网关单元不改变 control-center 前端；部署后按流程验证 Control Plane 与 Bridge 版本/注册。
+- 本次会话级观测：DB 迁移 + Control Plane + 前端 → bump 根 `package.json`；Pi 扩展是 Bridge 运行时 → bump `apps/bridge/package.json`；`apps/model-gateway` 有独立版本号 → bump 自己的 package.json；不改 DSH 插件版本。
 - 不改 Windows DSH 插件、不改 Matrix connector、不改 Grok 配置。
 
 ## 10. 测试与验收
@@ -375,7 +423,8 @@ http_headers = { Authorization = "Bearer <gatewayKey>" }
 ### 10.1 单元测试
 
 - `packages/model-registry`：schema 校验；候选解析（精确路由、`provider/model`、defaults、未知模型）；非法配置不改上一版；revision 稳定。
-- 网关：可重试分类表（含 429/5xx/中文无渠道/model_not_found vs 普通 400）；冷却递增/上限/Retry-After/成功重置/全冷却 fail-open；错误形状（OpenAI vs Anthropic）；鉴权（Bearer、x-api-key、缺 key、错 key）；`/v1/models`；请求体 model 改写保留其他字段；header 透传与过滤。
+- 网关：可重试分类只看状态码（408/429/5xx/520-524/529，400/404 含“无可用渠道”等文案也不重试）；冷却递增/上限/Retry-After/成功重置/全冷却 fail-open/触发 request id 与跳过记录；错误形状（OpenAI vs Anthropic）；鉴权（Bearer、x-api-key、缺 key、错 key）；`/v1/models`；请求体 model 改写保留其他字段；header 透传与过滤（含 `x-agent-bridge-*` 剥离）。
+- 会话级观测：fallback/cooldown 只看 HTTP 状态（400 + 不重试关键字不 fallback）；传输失败/超时不 fallback 不冷却并合成 502/504；`X-Oneapi-Request-Id` 捕获；归属头解析优先级与 `x-agent-bridge-*` 剥离；JSONL 元数据记录（不含 body/key）与流式完成/中断后的单行记录；cooldown 触发 id 与被跳过记录；Pi 扩展有/无 `AGENT_BRIDGE_SESSION_ID`；Control Plane tail（轮转/截断/幂等/坏行/重启游标）、native id 映射、TokensAPI mock（消费/错误/找不到/重试/分页）、`model-usage` API 与 Control Center 诚实展示状态。
 - 配置应用：三端 merger/patch 的 fixture 测试（保持注释/无关字段、BOM/CRLF、已有 profile、已有 env 字段、models.json 其他 provider 保留、缺文件创建、非法文件不写、权限/备份、幂等、还原恢复原值并保留后续无关改动、Windows rename 重试可单测模拟）；状态文件不含 key。
 - 协议解析：新消息类型 round-trip；旧 Bridge 不声明 feature 时不发送。
 
