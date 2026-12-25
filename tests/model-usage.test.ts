@@ -358,12 +358,13 @@ test("parseTokensApiLogItem tolerates both string and object `other` payloads", 
   assert.equal(fromString?.errorType, "rate_limit");
   assert.equal(fromString?.errorCode, "too_many");
   const fromObject = parseTokensApiLogItem({
-    type: 2, prompt_tokens: "9", completion_tokens: 3, other: { input_tokens: 9, cache_tokens: 1, quota: 4 },
+    type: 2, prompt_tokens: "9", completion_tokens: 3, cache_write_tokens: 2,
+    other: { input_tokens: 9, cache_tokens: 1, quota: 4 },
   }, "fallback");
   assert.equal(fromObject?.tokensApiRequestId, "fallback");
   assert.equal(fromObject?.inputTokens, 9);
   assert.equal(fromObject?.completionTokens, 3);
-  assert.equal(fromObject?.cacheTokens, 1);
+  assert.equal(fromObject?.cacheTokens, 3, "cache_tokens (read) + cache_write_tokens");
   assert.equal(fromObject?.quota, 4);
   assert.equal(parseTokensApiLogItem("garbage", "r"), undefined);
 });

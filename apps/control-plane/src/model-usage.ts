@@ -73,7 +73,12 @@ export function parseTokensApiLogItem(raw: unknown, fallbackRequestId: string): 
   const promptTokens = numberValue(row.prompt_tokens) ?? numberValue(other.prompt_tokens);
   const inputTokens = numberValue(row.input_tokens) ?? promptTokens ?? numberValue(other.input_tokens);
   const completionTokens = numberValue(row.completion_tokens) ?? numberValue(row.output_tokens) ?? numberValue(other.completion_tokens);
-  const cacheTokens = numberValue(row.cache_tokens) ?? numberValue(other.cache_tokens) ?? numberValue(other.cached_tokens);
+  const cacheReadTokens = numberValue(row.cache_tokens) ?? numberValue(other.cache_tokens) ?? numberValue(other.cached_tokens);
+  const cacheWriteTokens = numberValue(row.cache_write_tokens) ?? numberValue(other.cache_write_tokens)
+    ?? numberValue(other.cache_creation_tokens);
+  // new-api reports cache reads and writes separately; show one honest total in `cache`.
+  const cacheTokens = cacheReadTokens !== undefined || cacheWriteTokens !== undefined
+    ? (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) : undefined;
   const quota = numberValue(row.quota) ?? numberValue(other.quota);
   const statusCode = numberValue(other.status_code) ?? numberValue(other.status);
   const status = statusCode !== undefined ? String(statusCode) : stringValue(other.status);

@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.7.124",
+  "version": "0.7.125",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.3.0",
