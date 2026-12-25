@@ -1,9 +1,16 @@
 {
   "name": "@agent-bridge/bridge",
-  "version": "0.7.49",
+  "version": "0.7.50",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@agent-bridge/protocol": "workspace:*"
+    "@agent-bridge/protocol": "workspace:*",
+    "smol-toml": "^1.9.1"
+  },
+  "bin": {
+    "bridge-model-config": "./dist/model-config-cli.js"
+  },
+  "scripts": {
+    "model-config": "node dist/model-config-cli.js"
   }
 }

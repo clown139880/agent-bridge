@@ -12,6 +12,7 @@
     "@modelcontextprotocol/server": "^2.3.1",
     "hono": "^4.13.7",
     "mqtt": "^5.16.1",
-    "yaml": "^2.9.0"
+    "yaml": "^2.9.0",
+    "@agent-bridge/model-registry": "workspace:*"
   }
 }

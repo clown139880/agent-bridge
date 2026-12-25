@@ -1,7 +1,14 @@
+import pino from "pino";
 import { BridgeClient } from "./client.js";
 import { config } from "./config.js";
+import { ModelConfigManager } from "./model-config/index.js";
+
+const modelConfigLog = pino({ name: "bridge-model-config" });
+// Local kill switch: BRIDGE_MODEL_CONFIG=off never advertises the feature, so the Control Plane pushes nothing.
+const modelConfig = process.env.BRIDGE_MODEL_CONFIG === "off" ? undefined : new ModelConfigManager({ log: modelConfigLog });
 
 const client = new BridgeClient({
+  modelConfig,
   url: config.controlUrl,
   token: config.bridgeToken,
   machineId: config.machineId,

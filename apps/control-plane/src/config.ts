@@ -82,6 +82,13 @@ export const config = {
     source: bridgeUpdateSource,
     publishedAt: bridgeUpdatePublishedAt,
   } : undefined,
+  // Central model gateway push (docs/model-gateway-design.zh.md §6); off unless the registry, the gateway URL and a key are all set.
+  modelConfig: process.env.MODEL_REGISTRY && process.env.MODEL_GATEWAY_URL && (process.env.MODEL_GATEWAY_KEY_FILE || process.env.MODEL_GATEWAY_KEY) ? {
+    registryPath: process.env.MODEL_REGISTRY,
+    gatewayUrl: process.env.MODEL_GATEWAY_URL,
+    keyFile: process.env.MODEL_GATEWAY_KEY_FILE || undefined,
+    key: process.env.MODEL_GATEWAY_KEY || undefined,
+  } : undefined,
   // Secrets in OpenBao (docs/secrets-design.zh.md); off unless both are set.
   secrets: process.env.OPENBAO_ADDR && process.env.OPENBAO_TOKEN_FILE ? {
     address: process.env.OPENBAO_ADDR, tokenFile: process.env.OPENBAO_TOKEN_FILE, mount: process.env.OPENBAO_KV_MOUNT,

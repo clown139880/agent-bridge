@@ -48,6 +48,7 @@ import { bridgeEndpoint } from "./mcp/bridge.js";
 import { SessionContacts } from "./mcp/contacts.js";
 import { CallNotices } from "./call-notices.js";
 import { compareBridgeVersions } from "./bridge-version.js";
+import { ModelConfigService, type ModelConfigServiceOptions } from "./model-config.js";
 import { CanvasService, type CanvasOptions } from "./canvas.js";
 import { PostDeployResumer } from "./post-deploy.js";
 import { createHttpApp, type HttpEnv } from "./http.js";
@@ -86,6 +87,7 @@ export class ControlPlane {
   private readonly automations?: Automations;
   private readonly toolHub?: ToolHub;
   private readonly canvas: CanvasService;
+  readonly modelConfig: ModelConfigService | undefined;
   private readonly secrets?: SecretStore;
   private readonly toolReviewer?: ToolReviewer;
   /** Notices addressed `call:<who>`: call-bridge rings and reads them out. */
@@ -142,6 +144,8 @@ export class ControlPlane {
         source: string;
         publishedAt?: number;
       };
+      /** Central model gateway push (docs/model-gateway-design.zh.md §6); absent = feature off. */
+      modelConfig?: ModelConfigServiceOptions;
       webhook?: WebhookOptions;
       /** The operator's room for lifecycle notices, e.g. `matrix:!room:server`. */
       noticeTarget?: NoticeTarget;
@@ -235,6 +239,7 @@ export class ControlPlane {
       }
     }
     this.canvas = new CanvasService(options.canvas);
+    this.modelConfig = options.modelConfig ? new ModelConfigService(this.registry, options.modelConfig) : undefined;
     if (options.toolsRegistry) this.toolHub = new ToolHub(store.db, { registry: options.toolsRegistry, canvas: this.canvas, secrets, reviewer: tools,
       notify: (text, level) => this.controlStore.createNotice({ ...operator, text, level, source: "control-plane" }) });
     const hub = this.toolHub;
@@ -331,6 +336,7 @@ export class ControlPlane {
     await new Promise<void>((resolve) => this.http.listen(this.options.port, this.options.host, resolve));
     this.messages?.start();
     this.automations?.start();
+    this.modelConfig?.start();
     this.events?.start();
     this.calls?.start();
     // Secret values never reach stored history or notices; refreshed hourly so a rotated key is covered.
@@ -388,6 +394,7 @@ export class ControlPlane {
   async stop(): Promise<void> {
     clearInterval(this.cleanupTimer);
     this.automations?.stop();
+    this.modelConfig?.stop();
     this.events?.stop();
     this.calls?.stop();
     this.toolHub?.stop();
@@ -500,6 +507,7 @@ export class ControlPlane {
         this.controlStore.updateMachineConnection(registeredId, message.bridgeVersion,
           message.protocolVersion, message.features, message.sharedSkills);
         this.send(socket, { type: "registered", machineId: registeredId });
+        this.modelConfig?.bridgeRegistered(registeredId, message.features);
         this.sendUpdateAnnouncement(socket);
         this.replayControlActions(registeredId);
         this.postDeploy.bridgeRegistered(registeredId, message.bridgeVersion);
@@ -640,6 +648,10 @@ export class ControlPlane {
     }
     if (message.type === "model_catalog_response") {
       this.registry.resolveModels(machineId, message.requestId, message.error ? { error: message.error, models: [] } : { models: message.models ?? [] });
+      return;
+    }
+    if (message.type === "model_config.result") {
+      this.modelConfig?.handleResult(machineId, message);
       return;
     }
     if (message.type === "user_input_request") {

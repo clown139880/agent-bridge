@@ -468,6 +468,53 @@ export interface HistoryBackfillMessage {
   since: number;
 }
 
+/** The Bridge feature flag for model-config push/result exchange. */
+export const MODEL_CONFIG_FEATURE = "model-config";
+
+export type ModelConfigAgent = "codex-cli" | "claude-code" | "pi";
+
+export interface ModelConfigAgentDesired {
+  /** Default model name the agent should carry (a route or forwardable model name). */
+  model: string;
+}
+
+/** Control Plane -> Bridge (docs/model-gateway-design.zh.md §6.2). Sent only over the authenticated WS. */
+export interface ModelConfigPushMessage {
+  type: "model_config.push";
+  /** Normalized registry SHA-256; idempotency and status key. */
+  revision: string;
+  /** Gateway base like http://control-host:8788 (no /v1; each agent config appends what it needs). */
+  gatewayUrl: string;
+  /** Local gateway access key; never logged, never persisted to state files. */
+  gatewayKey: string;
+  /** Only the agents that should be enabled; a previously managed agent missing here means “revert”. */
+  agents: Partial<Record<ModelConfigAgent, ModelConfigAgentDesired>>;
+  /** Optional Pi model metadata from registry.catalog; defaults apply when omitted. */
+  catalog?: Record<string, { reasoning?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number }>;
+}
+
+export type ModelConfigAgentStatus = "applied" | "unchanged" | "reverted" | "failed";
+
+export interface ModelConfigAgentResult {
+  agent: ModelConfigAgent;
+  status: ModelConfigAgentStatus;
+  /** Whether a file changed (applied/reverted usually true; unchanged false). */
+  changed?: boolean;
+  /** A long-lived agent process (Codex Desktop/App Server) must restart for this to take effect. */
+  restartRequired?: boolean;
+  /** Touched/backup paths for troubleshooting; never file contents or keys. */
+  files?: string[];
+  error?: string;
+}
+
+/** Bridge -> Control Plane. */
+export interface ModelConfigResultMessage {
+  type: "model_config.result";
+  revision: string;
+  at: number;
+  results: ModelConfigAgentResult[];
+}
+
 export type BridgeToControlMessage =
   | RegisterMessage
   | BridgeUpdateCheckMessage
@@ -486,6 +533,7 @@ export type BridgeToControlMessage =
   | ActionProgressMessage
   | ActionResultMessage
   | ModelCatalogResponseMessage
+  | ModelConfigResultMessage
   | ArchiveGapMessage
   | ErrorMessage;
 
@@ -500,6 +548,7 @@ export type ControlToBridgeMessage =
   | ResolveUserInputActionMessage
   | DeleteSessionActionMessage
   | ModelCatalogRequestMessage
+  | ModelConfigPushMessage
   | ArchiveAckMessage
   | ArchiveGapAckMessage
   | HistoryBackfillMessage

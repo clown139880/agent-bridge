@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import {
   BRIDGE_PROTOCOL_VERSION,
+  MODEL_CONFIG_FEATURE,
   parseMessage,
   type ActionResultMessage,
   type AgentType,
@@ -88,6 +89,8 @@ export class BridgeClient {
     piProvider?: string;
     piModel?: string;
     piSessionDir?: string;
+    /** Optional model-config module (docs/model-gateway-design.zh.md §8); absent = feature not advertised. */
+    modelConfig?: import("./model-config/index.js").ModelConfigManager;
     allowedRoots: string[];
     reconnectMs: number;
     idleSessionTimeoutMs: number;
@@ -154,6 +157,7 @@ export class BridgeClient {
         command: options.piCommand ?? "pi",
         provider: options.piProvider,
         model: options.piModel,
+        modelConfigDefault: () => this.options.modelConfig?.piDefault(),
         sessionDir: options.piSessionDir,
         allowedRoots: options.allowedRoots,
         fetchAttachment: makeAttachmentFetcher(options.url, options.token),
@@ -314,7 +318,8 @@ export class BridgeClient {
         ],
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         features: ["session-inventory", "session-events", "session-actions", "turn-steer",
-          "turn-interrupt", "approvals", "user-input", "desktop-terminal-history", "history-backfill", "task-inventory"],
+          "turn-interrupt", "approvals", "user-input", "desktop-terminal-history", "history-backfill", "task-inventory",
+          ...(this.options.modelConfig ? [MODEL_CONFIG_FEATURE] : [])],
         bridgeVersion: this.options.version,
         sharedSkills: this.sharedSkillsStatus(),
         token: this.options.token,
@@ -371,6 +376,17 @@ export class BridgeClient {
         case "model_catalog_request":
           void this.adapterForType(message.agentType).models().then(models => this.send({ type: "model_catalog_response", requestId: message.requestId, models }))
             .catch(error => this.send({ type: "model_catalog_response", requestId: message.requestId, error: error instanceof Error ? error.message : String(error) }));
+          break;
+        case "model_config.push":
+          void this.options.modelConfig?.handlePush(message)
+            .then((result) => this.send(result))
+            .then(() => {
+              // Pi's model catalogue is cached for 5 minutes; a push changed models.json now (design §7.4).
+              const pi = this.adapters.get("pi") as { invalidateModelCatalog?: () => void } | undefined;
+              pi?.invalidateModelCatalog?.();
+            })
+            .catch((error) => this.send({ type: "model_config.result", revision: message.revision, at: Date.now(),
+              results: [{ agent: "codex-cli", status: "failed", error: error instanceof Error ? error.message : String(error) }] }));
           break;
         case "action.create_session":
         case "action.submit_turn":

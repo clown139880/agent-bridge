@@ -1,0 +1,223 @@
+/**
+ * Model gateway HTTP surface (docs/model-gateway-design.zh.md §5): endpoints, auth, body
+ * limits, /v1/models, /health, and per-request metadata logging. Plain Node http, no framework.
+ */
+import http from "node:http";
+import https from "node:https";
+import { randomUUID } from "node:crypto";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import type { RegistryProtocol, ModelRegistry } from "@agent-bridge/model-registry";
+import { authorize, type ClientKeySource } from "./auth.js";
+import { Cooldowns } from "./cooldown.js";
+import { badRequest, errorBody, methodNotAllowed, modelNotFoundError, notFound, payloadTooLarge, unauthorizedError } from "./errors.js";
+import { serveModelRequest } from "./proxy.js";
+import type { UpstreamKeys } from "./upstream-keys.js";
+
+export interface GatewaySettings {
+  /** Live registry accessor; undefined while no valid registry has been loaded. */
+  registry: () => ModelRegistry | undefined;
+  /** Client key source; undefined only with the explicit allow-anon loopback mode. */
+  key: ClientKeySource | undefined;
+  keys: UpstreamKeys;
+  log: { info(obj: object, msg?: string): void; warn(obj: object, msg?: string): void; error(obj: object, msg?: string): void; child(obj: object): unknown };
+  version: string;
+  cooldowns?: Cooldowns;
+  httpAgent?: http.Agent;
+  httpsAgent?: https.Agent;
+}
+
+interface Endpoint {
+  method: "GET" | "POST";
+  protocol: RegistryProtocol;
+  pathSuffix?: string;
+}
+
+const ENDPOINTS: Record<string, Endpoint> = {
+  "/v1/responses": { method: "POST", protocol: "responses" },
+  "/v1/messages": { method: "POST", protocol: "anthropic" },
+  "/v1/messages/count_tokens": { method: "POST", protocol: "anthropic", pathSuffix: "/count_tokens" },
+  "/v1/chat/completions": { method: "POST", protocol: "chat" },
+  "/v1/models": { method: "GET", protocol: "chat" },
+};
+
+/** Fixed epoch so /v1/models ordering is stable across requests (design: stable, index-ordered). */
+const MODELS_EPOCH = 1_700_000_000;
+
+function sendJson(response: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+  const json = JSON.stringify(body);
+  response.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(json), ...headers });
+  response.end(json);
+}
+
+function readJsonBody(request: http.IncomingMessage, maxBytes: number): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; tooLarge: boolean; error: ReturnType<typeof badRequest> | ReturnType<typeof payloadTooLarge> }> {
+  return new Promise((resolve) => {
+    const declared = Number(request.headers["content-length"] ?? "0");
+    if (declared > maxBytes) {
+      resolve({ ok: false, tooLarge: true, error: payloadTooLarge(maxBytes) });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    request.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        resolve({ ok: false, tooLarge: true, error: payloadTooLarge(maxBytes) });
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("error", () => resolve({ ok: false, tooLarge: false, error: badRequest("unreadable request body") }));
+    request.on("end", () => {
+      try {
+        const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!value || typeof value !== "object" || Array.isArray(value)) resolve({ ok: false, tooLarge: false, error: badRequest("request body must be a JSON object") });
+        else resolve({ ok: true, value: value as Record<string, unknown> });
+      } catch {
+        resolve({ ok: false, tooLarge: false, error: badRequest("request body is not valid JSON") });
+      }
+    });
+  });
+}
+
+/** OpenAI-shaped model list over the registry's route keys (the names agents type). */
+function modelsList(registry: ModelRegistry, url: URL): unknown {
+  const ids = Object.keys(registry.routes).sort();
+  const afterId = url.searchParams.get("after_id");
+  const start = afterId ? Math.max(0, ids.indexOf(afterId) + 1) : 0;
+  const limitParam = url.searchParams.get("limit");
+  const limitRaw = limitParam === null ? Number.NaN : Number(limitParam);
+  const limit = Number.isFinite(limitRaw) && limitRaw >= 0 ? Math.min(limitRaw, ids.length) : ids.length;
+  const data = ids.slice(start, start + limit).map((id) => ({
+    id,
+    object: "model",
+    created: MODELS_EPOCH,
+    created_at: MODELS_EPOCH,
+    owned_by: "agent-bridge",
+    display_name: id,
+  }));
+  return { object: "list", data };
+}
+
+export function createGatewayServer(settings: GatewaySettings): http.Server {
+  const cooldowns = settings.cooldowns ?? new Cooldowns();
+  const httpAgent = settings.httpAgent ?? new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 1024 });
+  const httpsAgent = settings.httpsAgent ?? new https.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 1024 });
+  const loopDelay = monitorEventLoopDelay({ resolution: 10 });
+  loopDelay.enable();
+
+  const server = http.createServer((request, response) => {
+    void handle(settings, cooldowns, httpAgent, httpsAgent, loopDelay, request, response).catch((error) => {
+      settings.log.error({ error, url: request.url }, "model gateway request crashed");
+      if (!response.headersSent) sendJson(response, 500, errorBody("chat", { status: 500, type: "api_error", message: "internal gateway error" }));
+      else response.destroy();
+    });
+  });
+  // Long-lived SSE both ways: no total request cap; header timeouts only guard slow clients.
+  server.requestTimeout = 0;
+  server.keepAliveTimeout = 75_000;
+  server.headersTimeout = 80_000;
+  // Release everything a listening server could keep ref'd, so closing it lets a process exit.
+  server.on("close", () => {
+    loopDelay.disable();
+    if (!settings.httpAgent) httpAgent.destroy();
+    if (!settings.httpsAgent) httpsAgent.destroy();
+  });
+  return server;
+}
+
+async function handle(
+  settings: GatewaySettings,
+  cooldowns: Cooldowns,
+  httpAgent: http.Agent,
+  httpsAgent: https.Agent,
+  loopDelay: ReturnType<typeof monitorEventLoopDelay>,
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+): Promise<void> {
+  const started = Date.now();
+  const url = new URL(request.url ?? "/", "http://gateway.local");
+  const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+
+  if (path === "/health") {
+    sendJson(response, 200, {
+      ok: true,
+      service: "model-gateway",
+      version: settings.version,
+      rss_mb: Math.round((process.memoryUsage.rss() / 1048576) * 10) / 10,
+      event_loop_p99_ms: Math.round((loopDelay.percentile(99) ?? 0) / 1e6 * 100) / 100,
+    });
+    return;
+  }
+
+  const endpoint = ENDPOINTS[path];
+  const requestId = randomUUID();
+  const protocol: RegistryProtocol = endpoint?.protocol ?? "chat";
+  const deny = (error: ReturnType<typeof unauthorizedError>): void => sendJson(response, error.status, errorBody(protocol, error));
+
+  if (!endpoint) {
+    deny(notFound(path));
+    return;
+  }
+  if (endpoint.method !== request.method) {
+    deny(methodNotAllowed());
+    return;
+  }
+  if (settings.key && !authorize(request, settings.key)) {
+    deny(unauthorizedError(protocol));
+    return;
+  }
+
+  const registry = settings.registry();
+  if (!registry) {
+    deny({ status: 503, type: "api_error", code: "registry_unavailable", message: "no valid model registry is loaded" });
+    return;
+  }
+
+  if (path === "/v1/models") {
+    sendJson(response, 200, modelsList(registry, url));
+    return;
+  }
+
+  const bodyResult = await readJsonBody(request, registry.defaults.max_body_bytes);
+  if (!bodyResult.ok) {
+    if (bodyResult.tooLarge) {
+      // The unread body would desync the keep-alive stream: answer, then close the connection.
+      response.writeHead(bodyResult.error.status, { "content-type": "application/json", "connection": "close" });
+      response.end(JSON.stringify(errorBody(protocol, bodyResult.error)), () => request.destroy());
+      return;
+    }
+    deny(bodyResult.error);
+    return;
+  }
+  const body = bodyResult.value;
+  if (typeof body.model !== "string" || !body.model) {
+    deny(badRequest("the request must carry a non-empty string `model`"));
+    return;
+  }
+
+  const log = { info: (obj: object, msg?: string) => settings.log.info({ requestId, ...obj }, msg), warn: (obj: object, msg?: string) => settings.log.warn({ requestId, ...obj }, msg), error: (obj: object, msg?: string) => settings.log.error({ requestId, ...obj }, msg) };
+  const outcome = await serveModelRequest(
+    { registry, protocol: endpoint.protocol, pathSuffix: endpoint.pathSuffix, body, keys: settings.keys, cooldowns, httpAgent, httpsAgent, log },
+    request,
+    response,
+  );
+  if (!outcome.served && !response.headersSent && outcome.finalStatus === 404) {
+    // No usable candidate for this model: answer in the request protocol's not-found shape.
+    sendJson(response, 404, errorBody(endpoint.protocol, modelNotFoundError(String(body.model))));
+    outcome.finalStatus = 404;
+  }
+  // Metadata-only request log: never the body, prompts, or any key material.
+  settings.log.info({
+    requestId,
+    endpoint: path,
+    protocol: endpoint.protocol,
+    requestedModel: body.model,
+    servedProvider: outcome.servedProvider,
+    servedModel: outcome.servedModel,
+    tries: outcome.tries,
+    finalStatus: outcome.finalStatus,
+    totalMs: Date.now() - started,
+    stream: request.headers.accept?.toString().includes("event-stream") || Boolean(body.stream),
+    clientAborted: outcome.clientAborted,
+  }, "model gateway request");
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@agent-bridge/model-gateway",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@agent-bridge/model-registry": "workspace:*"
+  }
+}

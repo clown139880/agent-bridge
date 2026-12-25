@@ -1,0 +1,27 @@
+[Unit]
+Description=Agent Bridge central model gateway
+Documentation=docs/model-gateway-design.zh.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/agent-bridge
+ExecStart=/usr/bin/node /root/agent-bridge/apps/model-gateway/dist/index.js
+# MODEL_REGISTRY, MODEL_GATEWAY_HOST/PORT/KEY_FILE, OPENBAO_ADDR/TOKEN_FILE, gateway upstream key envs.
+# The unit is only installed when this file exists and enables the gateway (deploy/hal/deploy.sh).
+EnvironmentFile=/etc/agent-bridge/model-gateway.env
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-model-gateway
+# Long-lived SSE streams: give the graceful window time to drain them.
+TimeoutStopSec=15
+# The gateway only needs outbound upstream access; keep the rest locked down.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

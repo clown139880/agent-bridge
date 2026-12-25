@@ -104,11 +104,18 @@ export class PiAdapter implements AgentAdapter {
   /** How long a fetched catalogue is trusted before the next request re-reads it. */
   private static readonly MODEL_CATALOG_TTL_MS = 5 * 60_000;
 
+  /** Force the next models() call to refetch: a model-config push just rewrote models.json (§7.4). */
+  invalidateModelCatalog(): void {
+    this.modelsFetchedAt = undefined;
+  }
+
   constructor(
     private readonly options: {
       command: string;
       provider?: string;
       model?: string;
+      /** Gateway-pushed runtime default (docs/model-gateway-design.zh.md §8.5): wins over `provider`/`model` for fresh sessions. */
+      modelConfigDefault?: () => { provider: string; model: string } | undefined;
       sessionDir?: string;
       allowedRoots: string[];
       fetchAttachment?: AttachmentFetcher;
@@ -182,10 +189,11 @@ export class PiAdapter implements AgentAdapter {
     // A resumed session without a requested model passes neither flag: pi then
     // restores the model its session file last recorded, so a switch survives
     // the process being reaped or the Bridge restarting.
-    const effectiveModel = model ?? (resumeNativeId ? undefined : this.options.model);
+    const gatewayDefault = resumeNativeId ? undefined : this.options.modelConfigDefault?.();
+    const effectiveModel = model ?? gatewayDefault?.model ?? (resumeNativeId ? undefined : this.options.model);
     const launchProvider = effectiveModel?.includes("/")
       ? effectiveModel.slice(0, effectiveModel.indexOf("/"))
-      : effectiveModel || !resumeNativeId ? this.options.provider : undefined;
+      : effectiveModel || !resumeNativeId ? (gatewayDefault?.provider ?? this.options.provider) : undefined;
     if (launchProvider) { args.push("--provider", launchProvider); }
     if (effectiveModel) {
       const launchModel = bareModelId(effectiveModel);

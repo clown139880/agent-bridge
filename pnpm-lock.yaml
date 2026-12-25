@@ -14,6 +14,9 @@ importers:
       pino:
         specifier: ^9.9.4
         version: 9.14.0
+      smol-toml:
+        specifier: ^1.9.1
+        version: 1.9.1
       ws:
         specifier: ^8.18.3
         version: 8.21.3
@@ -36,6 +39,9 @@ importers:
       '@agent-bridge/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+      smol-toml:
+        specifier: ^1.9.1
+        version: 1.9.1
 
   apps/control-center:
     dependencies:
@@ -85,6 +91,9 @@ importers:
       '@agent-bridge/database':
         specifier: workspace:*
         version: link:../../packages/database
+      '@agent-bridge/model-registry':
+        specifier: workspace:*
+        version: link:../../packages/model-registry
       '@agent-bridge/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -119,6 +128,12 @@ importers:
       '@types/sanitize-html':
         specifier: 2.16.0
         version: 2.16.0
+
+  apps/model-gateway:
+    dependencies:
+      '@agent-bridge/model-registry':
+        specifier: workspace:*
+        version: link:../../packages/model-registry
 
   integrations/dsh-agent-control:
     dependencies:
@@ -240,6 +255,12 @@ importers:
       '@agent-bridge/transcript':
         specifier: workspace:*
         version: link:../transcript
+
+  packages/model-registry:
+    dependencies:
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
 
   packages/protocol: {}
 
@@ -5301,6 +5322,10 @@ packages:
   smart-buffer@4.2.0:
     resolution: {integrity: sha512-94hK0Hh8rPqQl2xXc3HsaBoOXKV20MToPkcXvwbISWLEs+64sBq5kFgn2kJDHb1Pry9yrP0dxrCI9RRci7RXKg==}
     engines: {node: '>= 6.0.0', npm: '>= 3.0.0'}
+
+  smol-toml@1.9.1:
+    resolution: {integrity: sha512-j7WyPdf0CJoutMzMoPLF/bVXHtKZIT9Rb4eGeEbWw8X2t5oirjPgpL+OpaENZrILYaXqYwnVH+qgUwVbl+pUJQ==}
+    engines: {node: '>= 18'}
 
   socks@2.8.10:
     resolution: {integrity: sha512-e0VyvkVTwVYViNovRkZ9aodhxVlyoMn7eJhVUPxZ+eK9P/7CBkxvvsBOHqFPEH416726W8tLXXXjKwqgTErrCQ==}
@@ -11435,6 +11460,8 @@ snapshots:
   siginfo@2.0.0: {}
 
   smart-buffer@4.2.0: {}
+
+  smol-toml@1.9.1: {}
 
   socks@2.8.10:
     dependencies:

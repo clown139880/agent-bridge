@@ -25,6 +25,15 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 branch=main
 units=(agent-control-plane.service agent-bridge-hal.service)
+# The central model gateway joins the units only on machines that configure it (docs/model-gateway-design.zh.md §9).
+gateway_env=/etc/agent-bridge/model-gateway.env
+gateway_enabled=false
+if [ -f "$gateway_env" ] && grep -qs '^MODEL_REGISTRY=/' "$gateway_env"; then
+  gateway_enabled=true
+  units+=(agent-model-gateway.service)
+fi
+gateway_port=$( { sed -n 's/^MODEL_GATEWAY_PORT=//p' "$gateway_env" 2>/dev/null || true; } | tail -n 1)
+gateway_port=${gateway_port:-8788}
 # Installed and enabled alongside the services, never restarted by a deploy.
 timers=(openbao-token-renew.timer)
 marker=${AGENT_BRIDGE_DEPLOYED_MARKER:-/var/lib/agent-bridge/deployed-commit}
@@ -156,6 +165,10 @@ for timer in "${timers[@]}"; do
   systemctl enable --now "$timer"
   log "enabled $timer"
 done
+if [ "$gateway_enabled" = true ]; then
+  systemctl is-enabled --quiet agent-model-gateway.service || systemctl enable agent-model-gateway.service
+  log "model gateway is enabled (port $gateway_port)"
+fi
 # 0.7 replaced abctl (packages/cli) with /mcp/bridge; drop the link this script used to create.
 if [ "$(readlink /usr/local/bin/abctl 2>/dev/null)" = "$repo/packages/cli/bin/abctl" ]; then
   rm -f /usr/local/bin/abctl
@@ -198,7 +211,8 @@ systemctl restart --no-block "${units[@]}"
 "$hosted" && exit 0
 for _ in $(seq 1 30); do
   sleep 2
-  if systemctl is-active --quiet "${units[@]}" && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
+  if systemctl is-active --quiet "${units[@]}" && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1 \
+    && { [ "$gateway_enabled" != true ] || curl -fsS --max-time 2 "http://127.0.0.1:$gateway_port/health" >/dev/null 2>&1; }; then
     log "deployed $version ($target)"
     exit 0
   fi

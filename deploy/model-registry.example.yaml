@@ -1,0 +1,41 @@
+# Central model registry (docs/model-gateway-design.zh.md §4).
+# Install at the path named by MODEL_GATEWAY_REGISTRY (gateway) / MODEL_REGISTRY (Control Plane);
+# both read this one file. Keys are referenced as env:NAME or openbao:path#FIELD, never inlined.
+version: 1
+
+defaults:
+  provider: tokensapi            # unknown model names forward to this provider under their own name
+  fallback: []                   # the ladder always ends at the requested model itself
+  cooldown_ms: 30000
+  max_cooldown_ms: 600000
+  first_byte_timeout_ms: 300000
+  idle_timeout_ms: 180000
+  max_body_bytes: 67108864
+
+providers:
+  tokensapi:
+    base_url: https://api.tokenserver.top
+    auth: bearer
+    key_ref: env:TOKENSAPI_KEY
+    protocols: [anthropic, responses, chat]
+  modeldeck:
+    base_url: http://127.0.0.1:4000
+    auth: x-api-key
+    key_ref: env:MODELDECK_KEY
+    protocols: [responses, chat]
+
+routes:
+  qwen4: [modeldeck/qwen4-35b-a3b, tokensapi/qwen4-35b-a3b]
+  claude-sonnet: [tokensapi/claude-sonnet-4-5-20250929]
+
+# Optional Pi model metadata the gateway advertises through /v1/models.
+catalog:
+  qwen4-35b-a3b: { reasoning: true, input: [text], context_window: 131072, max_tokens: 8192 }
+  claude-sonnet-4-5-20250929: { reasoning: true, input: [text, image], context_window: 200000, max_tokens: 8192 }
+
+# Which local agents get configured on each machine and with which default model.
+# Agents absent here are reverted to plain local use on machines that applied them before.
+agents:
+  codex-cli:  { model: qwen4 }
+  claude-code: { model: claude-sonnet }
+  pi:         { model: qwen4 }
