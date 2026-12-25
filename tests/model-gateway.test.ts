@@ -806,7 +806,7 @@ test("a stream writes its single final record after the client finishes or abort
     const abortedReader = abortedResponse.body!.getReader();
     await abortedReader.read();
     await abortedReader.cancel().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, 350));
     const lines = readFileSync(file, "utf8").trim().split("\n");
     assert.equal(lines.length, 2, "each stream request still writes one line");
     const aborted = JSON.parse(lines[1]!) as ModelRequestLogRecord;
@@ -815,6 +815,39 @@ test("a stream writes its single final record after the client finishes or abort
     assert.equal(aborted.finalStatus, 200);
   } finally {
     release();
+    await gateway.close();
+    await requestLog.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a client closing right after the terminal chunk is not reported as aborted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gateway-log-terminal-"));
+  const file = join(dir, "requests.jsonl");
+  const requestLog = new RequestLog(file, { warn() {} });
+  slots.a = (_request, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write("data: [DONE]\n\n");
+    // Like an upstream whose FIN arrives shortly after the terminal event.
+    setTimeout(() => { if (!response.writableEnded) response.end(); }, 50).unref();
+  };
+  const gateway = await startGateway(registryYaml(), new Cooldowns(), requestLog);
+  try {
+    const response = await gateway.request("/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "simple", stream: true }),
+    });
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    assert.match(new TextDecoder().decode(first.value), /\[DONE\]/);
+    await reader.cancel().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const lines = readFileSync(file, "utf8").trim().split("\n");
+    assert.equal(lines.length, 1);
+    const record = JSON.parse(lines[0]!) as ModelRequestLogRecord;
+    assert.equal(record.finalStatus, 200);
+    assert.equal(record.clientAborted, false, "closing after the terminal event is a completed response");
+  } finally {
     await gateway.close();
     await requestLog.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });

@@ -30,6 +30,8 @@ const HOP_BY_HOP_RESPONSE = new Set([
 ]);
 
 const MAX_ERROR_BODY = 1_048_576; // 1 MiB
+/** A client that closes right after reading the terminal SSE event is not an aborted request. */
+const CLIENT_CLOSE_GRACE_MS = 150;
 
 export const PROTOCOL_PATHS: Record<RegistryProtocol, string> = {
   responses: "/v1/responses",
@@ -177,6 +179,7 @@ function attemptUpstream(
       if (status >= 200 && status < 300) {
         clientResponse.writeHead(status, endToEndResponseHeaders(response.headers));
         let idleTimer: NodeJS.Timeout | undefined;
+        let closeGraceTimer: NodeJS.Timeout | undefined;
         let streamSettled = false;
         let resolveSettlement!: (value: StreamSettlement) => void;
         const settlement = new Promise<StreamSettlement>((resolveDone) => { resolveSettlement = resolveDone; });
@@ -184,6 +187,7 @@ function attemptUpstream(
           if (streamSettled) return;
           streamSettled = true;
           clearTimeout(idleTimer);
+          clearTimeout(closeGraceTimer);
           resolveSettlement(value);
         };
         const armIdle = (): void => {
@@ -214,13 +218,22 @@ function attemptUpstream(
         const onClientClose = (): void => {
           clearTimeout(idleTimer);
           idleTimer = undefined;
-          if (!clientResponse.writableEnded) {
+          if (clientResponse.writableEnded) { settleStream({ clientAborted: false }); return; }
+          // pi and other SSE clients stop reading at the terminal event and close before the
+          // upstream sends FIN. Stop writing to the dead response and give the upstream a short
+          // grace to finish; if it ends, the answer was complete and this is not a client abort.
+          response.unpipe(clientResponse);
+          if (response.readableEnded || response.complete) { settleStream({ clientAborted: false }); return; }
+          const abortNow = (): void => {
             aborted.value = true;
             response.destroy();
             settleStream({ clientAborted: true, ...(attempt.error ? { error: attempt.error } : {}) });
-          } else {
-            settleStream({ clientAborted: false });
-          }
+          };
+          if (response.destroyed) { abortNow(); return; }
+          response.resume();
+          response.once("end", () => settleStream({ clientAborted: false }));
+          closeGraceTimer = setTimeout(abortNow, CLIENT_CLOSE_GRACE_MS);
+          closeGraceTimer.unref();
         };
         clientResponse.once("close", onClientClose);
         response.pipe(clientResponse);
