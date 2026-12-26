@@ -289,6 +289,12 @@ details > summary.list-group { cursor: pointer; }
 .target-option span:last-child { flex: 1; }
 .hook-url { margin: 4px 0; font: .78rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }
 /* Session-level model gateway usage (ModelUsagePanel). Reuses the page palette and type scale. */
+.model-usage-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; width: 100%; min-height: 34px; padding: .35rem .6rem;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--soft); color: inherit; font-size: .72rem; text-align: left; }
+.model-usage-bar-title { font-weight: 650; color: var(--muted); }
+.model-usage-bar-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.model-usage-bar-more { margin-left: auto; color: var(--muted); }
+.model-usage-sheet .model-usage { margin: 0; padding: 0; border: 0; background: transparent; }
 .model-usage { margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--soft); font-size: .78rem; }
 .model-usage-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .model-usage-head strong { font-size: .82rem; }

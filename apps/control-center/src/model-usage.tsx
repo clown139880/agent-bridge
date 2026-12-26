@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { explain } from "./api/client";
 import { segment, type ModelUsageRequest, type ModelUsageTotals, type SessionModelUsage } from "./api/types";
 import type { ControlState } from "./state";
@@ -123,13 +124,38 @@ export function ModelUsageView({ data, error }: { data?: SessionModelUsage; erro
   </section>;
 }
 
+/** One-line summary kept in the bottom dock, so the actual model is visible without scrolling up. */
+export function ModelUsageBarView({ data, error }: { data?: SessionModelUsage; error?: string }) {
+  if (error) return <button type="button" className="model-usage-bar">
+    <span className="model-usage-bar-title">模型与用量</span>
+    <span className="model-error">{error}</span><span className="model-usage-bar-more">›</span></button>;
+  if (!data) return <button type="button" className="model-usage-bar" aria-busy="true">
+    <span className="model-usage-bar-title">模型与用量</span>
+    <span className="hint">正在读取…</span><span className="model-usage-bar-more">›</span></button>;
+  const summary = data.summary;
+  const usage = summary.usage;
+  if (summary.requestCount === 0) return <button type="button" className="model-usage-bar">
+    <span className="model-usage-bar-title">模型与用量</span>
+    <span className="hint">暂无模型请求</span><span className="model-usage-bar-more">›</span></button>;
+  const actual = summary.actualModels.map(item =>
+    `${item.provider ? `${item.provider}/` : ""}${item.model} ×${item.count}`).join(" · ");
+  return <button type="button" className="model-usage-bar">
+    <span className="model-usage-bar-title">模型与用量</span>
+    <span className="model-usage-bar-main">实际 {actual || "未知"} · {summary.requestCount} 次</span>
+    {summary.fallbackCount > 0 && <span className="model-badge">fallback {summary.fallbackCount}</span>}
+    <span className={`model-usage-state ${usage.status}`}>{usageLabel(usage.status, usage.backfillEnabled)}</span>
+    <span className="model-usage-bar-more">›</span></button>;
+}
+
 /**
- * Session-level panel. Fetches when the session opens, then polls gently while the page is
- * visible and pauses while hidden; coming back to the page refreshes immediately.
+ * Session-level panel. The compact bar lives in the composer dock; the full details open in a
+ * bottom sheet. Fetches when the session opens, then polls gently while the page is visible and
+ * pauses while hidden; coming back to the page refreshes immediately.
  */
 export function ModelUsagePanel({ control, sessionId }: { control: ControlState; sessionId: string }) {
   const [data, setData] = useState<SessionModelUsage>();
   const [error, setError] = useState("");
+  const [open, setOpen] = useState(false);
   const latest = useRef(0);
   useEffect(() => {
     let disposed = false;
@@ -159,5 +185,22 @@ export function ModelUsagePanel({ control, sessionId }: { control: ControlState;
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [control, sessionId]);
-  return <ModelUsageView data={data} error={error || undefined} />;
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open]);
+  return <>
+    <div onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open}>
+      <ModelUsageBarView data={data} error={error || undefined} />
+    </div>
+    {open && createPortal(<div className="sheet-backdrop" onClick={() => setOpen(false)}>
+      <div className="sheet model-usage-sheet" role="dialog" aria-modal="true" aria-label="模型与用量" onClick={e => e.stopPropagation()}>
+        <div className="sheet-grip" aria-hidden="true" />
+        <ModelUsageView data={data} error={error || undefined} />
+        <button type="button" className="sheet-close" onClick={() => setOpen(false)}>关闭</button>
+      </div>
+    </div>, document.body)}
+  </>;
 }

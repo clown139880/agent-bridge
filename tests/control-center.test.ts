@@ -538,8 +538,9 @@ test("Enter sends from a hardware keyboard and adds a line from an on-screen one
 
 test("the model usage panel shows honest sync states and metadata without misleading zeros", async () => {
   const { createElement, renderToStaticMarkup } = await import("../apps/control-center/test/render.js");
-  const { ModelUsageView } = await import("../apps/control-center/src/model-usage.js");
+  const { ModelUsageView, ModelUsageBarView } = await import("../apps/control-center/src/model-usage.js");
   const render = (props: { data?: unknown; error?: string }) => renderToStaticMarkup(createElement(ModelUsageView as never, props as never));
+  const renderBar = (props: { data?: unknown; error?: string }) => renderToStaticMarkup(createElement(ModelUsageBarView as never, props as never));
   const totals = { inputTokens: 14, promptTokens: 10, completionTokens: 7, cacheTokens: 1, quota: 12, consumptionLogs: 2, errorLogs: 0 };
   const baseSummary = {
     requestCount: 2, servedCount: 1, failedCount: 1, clientAbortedCount: 0, fallbackCount: 1, cooldownSkipCount: 1,
@@ -611,4 +612,8 @@ test("the model usage panel shows honest sync states and metadata without mislea
   assert.match(withLogs, /输入 14/);
   assert.match(withLogs, /quota 12/);
   assert.match(withLogs, /TokensAPI 上游模型 deepseek-upstream/);
+  const bar = renderBar({ data: data({ status: "pending", backfillEnabled: false, resolvedRequests: 0 }, []) });
+  assert.match(bar, /实际 relay-a\/ok ×1/);
+  assert.match(bar, /fallback 1/);
+  assert.match(bar, /未配置计费同步/);
 });

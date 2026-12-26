@@ -841,7 +841,6 @@ function Detail({ control, state, id, banners }: { control: ControlState; state:
       </>} />
     {banners}
     {session?.error && <p className="error">{session.error.error.message}</p>}
-    {session && <ModelUsagePanel control={control} sessionId={id} />}
     <div className="transcript" ref={transcript}>
       {state.historyMore && <button className="load-more" disabled={state.moreLoading} onClick={() => {
         anchor.current = { top: window.scrollY, height: transcript.current?.scrollHeight ?? 0 }; void control.moreHistory();
@@ -875,6 +874,7 @@ function Detail({ control, state, id, banners }: { control: ControlState; state:
         : { input: draft, delivery: "start_turn", ...modelBody(model), ...attachmentBody(state, id) };
       void control.submit(`/sessions/${segment(id)}/turns`, body, id);
     }}>
+      {session && <ModelUsagePanel control={control} sessionId={id} />}
       {pendingCount > 0 && <button type="button" className="pending-strip" onClick={() => pendingPanel.current?.scrollIntoView({ block: "start", behavior: "smooth" })}>
         <span className="dot" aria-hidden="true" />{[state.approvals.length && `${state.approvals.length} 项审批`, state.inputs.length && `${state.inputs.length} 个问题`].filter(Boolean).join(" · ")}等你处理<span>查看 ↓</span></button>}
       <AttachmentList control={control} state={state} id={id} />

@@ -243,7 +243,7 @@ agents:
 - `GET /api/v1/sessions/:id/model-usage`（沿用现有 `/api/v1` 鉴权与浏览器同源入口，session 不存在按现有规范返回 404 `session_not_found`；支持 `?limit=`，默认 20，最大 100）。返回：
   - `summary`：请求数、成功/失败/客户端中断数、fallback 请求数（同一次请求里有多个真实 attempt）、冷却跳过次数、实际模型集合与次数、请求模型集合、用量同步状态（`none`/`pending`/`partial`/`done`/`unavailable` + 各状态计数 + `backfillEnabled` + `resolvedRequests`）和 tokens/cache/quota 合计。
   - `requests`：最近若干条请求明细（requested/served、finalStatus、stream、clientAborted、耗时、`fallback`、每个 attempt 的状态/耗时/错误/skipped/冷却触发 requestId/tokensApiRequestId、usage 状态/日志明细/缺失 id）。不返回 key、prompt、请求体或响应体。
-- Control Center 在现有会话详情页加入「模型与用量」区域（不新建独立页面、不做实时推送）：打开会话即请求该 API，页面可见时每 ~12s 轮询，页面隐藏时暂停；要求诚实展示——用量尚未同步显示「同步中」，无可展示日志显示「暂无计费记录」，不显示误导性的 0 费用；quota 直接展示 TokensAPI 原始 quota，不自建价格表或汇率。DSH 插件不在本次范围（可复用同一 API）。
+- Control Center 在现有会话详情页加入「模型与用量」区域（不新建独立页面、不做实时推送）：紧凑摘要行固定在输入框上方的底部 dock，始终可见（长会话自动滚到底部时不会被滚出屏幕），点击打开底部弹层看完整明细；打开会话即请求该 API，页面可见时每 ~12s 轮询，页面隐藏时暂停；要求诚实展示——用量尚未同步显示「同步中」，无可展示日志显示「暂无计费记录」，不显示误导性的 0 费用；quota 直接展示 TokensAPI 原始 quota，不自建价格表或汇率。DSH 插件不在本次范围（可复用同一 API）。
 
 ## 6. 路由表与控制面下发
 
