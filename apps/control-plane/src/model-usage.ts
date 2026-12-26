@@ -11,7 +11,7 @@
 import { readFileSync } from "node:fs";
 import {
   EMPTY_USAGE_TOTALS, type ModelRequestAttempt, type ModelRequestStore, type ModelRequestUsage, type ModelRequestUsageCandidate,
-  type ModelRequestUsageLog, type ModelRequestUsageTotals, type ModelRequestRow,
+  type ModelRequestUsageLog, type ModelRequestUsageTotals, type ModelRequestUsageUpdate, type ModelRequestRow,
 } from "@agent-bridge/database";
 
 export type TokensApiQuotaDisplayType = "USD" | "CNY" | "TOKENS" | "CUSTOM";
@@ -149,6 +149,25 @@ class TokensApiLogError extends Error {
   constructor(readonly code: string) { super(code); }
 }
 
+function candidateIds(candidate: ModelRequestUsageCandidate): string[] {
+  return [...new Set(candidate.attempts
+    .map((attempt) => attempt.tokensApiRequestId)
+    .filter((id): id is string => typeof id === "string" && id.length > 0))];
+}
+
+function indexLogItems(items: unknown[], fallbackRequestId = ""): Map<string, ModelRequestUsageLog[]> {
+  const grouped = new Map<string, ModelRequestUsageLog[]>();
+  for (const item of items) {
+    const parsed = parseTokensApiLogItem(item, fallbackRequestId);
+    if (!parsed || !parsed.tokensApiRequestId || (parsed.type !== 2 && parsed.type !== 5)) continue;
+    const list = grouped.get(parsed.tokensApiRequestId) ?? [];
+    list.push(parsed);
+    grouped.set(parsed.tokensApiRequestId, list);
+  }
+  for (const [id, logs] of grouped) grouped.set(id, dedupeLogs(logs));
+  return grouped;
+}
+
 function numberValue(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string" && value.trim()) {
@@ -277,6 +296,9 @@ export class ModelUsageBackfill {
   private warnedDisabled = false;
   private lastBatchError: string | undefined;
   private batchLogs?: { at: number; byId: Map<string, ModelRequestUsageLog[]> };
+  private batchFailedAt: number | undefined;
+  private selfBatchLogs?: { at: number; byId: Map<string, ModelRequestUsageLog[]> };
+  private selfBatchFailedAt: number | undefined;
 
   constructor(options: ModelUsageBackfillOptions) {
     this.store = options.store;
@@ -286,7 +308,7 @@ export class ModelUsageBackfill {
     this.accessTokenFile = options.accessTokenFile;
     this.apiKey = options.apiKey;
     this.apiKeyFile = options.apiKeyFile;
-    this.tokenRefreshMs = Math.max(1_000, options.tokenRefreshMs ?? 120_000);
+    this.tokenRefreshMs = Math.max(1_000, options.tokenRefreshMs ?? 70_000);
     this.userId = options.userId;
     this.pollMs = options.pollMs ?? 15_000;
     this.timeoutMs = options.timeoutMs ?? 10_000;
@@ -333,35 +355,47 @@ export class ModelUsageBackfill {
     }
     const candidates = this.store.usageCandidates(this.maxAttempts, 500, { now, baseMs: this.retryBaseMs, maxMs: this.retryMaxMs });
     if (!candidates.length) return 0;
-    let batch: { byId: Map<string, ModelRequestUsageLog[]>; fetched: boolean } | undefined;
+
+    // Both modes resolve candidates from one cached list of recent TokensAPI logs. The API-key
+    // mode reads one /api/log/token response; the access-token mode reads one recent
+    // /api/log/self page and only falls back to exact per-request lookups for ids not in it.
+    let batch: { byId: Map<string, ModelRequestUsageLog[]>; fetched: boolean };
     if (!token) {
       try { batch = await this.tokenLogsIndex(apiKey!, now); }
       catch (error) {
+        this.batchFailedAt = now;
         const code = error instanceof TokensApiLogError ? error.code : "fetch_failed";
         if (this.lastBatchError !== code) {
           this.lastBatchError = code;
-          this.log.warn({ error: code }, "token-scoped TokensAPI log fetch failed; retrying next tick");
+          this.log.warn({ error: code }, "token-scoped TokensAPI log fetch failed; retrying later");
         }
         return 0;
       }
+    } else {
+      batch = await this.selfLogsIndex(token, now);
     }
-    let processed = 0;
+
+    const updates: ModelRequestUsageUpdate[] = [];
+    let networkRows = 0;
     for (const candidate of candidates) {
-      if (processed >= this.maxRowsPerTick) break;
-      if (batch && !batch.fetched) {
+      const ids = candidateIds(candidate);
+      const allLocal = ids.length === 0 || ids.every((id) => batch.byId.has(id));
+      if (!token && !batch.fetched) {
         // Reusing a cached token-log list: do not burn retry attempts on logs that may
         // simply have been written after the cache was fetched; wait for the refresh.
-        const missingNow = candidate.attempts.some((attempt) => attempt.tokensApiRequestId
-          && !batch!.byId.has(attempt.tokensApiRequestId));
-        if (missingNow) continue;
+        if (!allLocal) continue;
       }
-      processed += 1;
+      if (token && !allLocal) {
+        if (networkRows >= this.maxRowsPerTick) continue;
+        networkRows += 1;
+      }
       const lookup = token
-        ? (id: string) => this.fetchLogsForRequestId(id, token)
-        : (id: string) => Promise.resolve(batch!.byId.get(id) ?? []);
-      await this.processCandidate(candidate, lookup, now);
+        ? async (id: string) => batch.byId.get(id) ?? this.fetchLogsForRequestId(id, token)
+        : (id: string) => Promise.resolve(batch.byId.get(id) ?? []);
+      updates.push(await this.buildCandidateUpdate(candidate, lookup, now));
     }
-    return processed;
+    this.store.saveUsages(updates);
+    return updates.length;
   }
 
   private resolveToken(): string | undefined {
@@ -407,23 +441,20 @@ export class ModelUsageBackfill {
     this.log.warn({ error: message }, "cannot read TOKENSAPI_API_KEY_FILE; usage backfill waits");
   }
 
-  private async processCandidate(
+  private async buildCandidateUpdate(
     candidate: ModelRequestUsageCandidate,
     logsForId: (id: string) => Promise<ModelRequestUsageLog[]>,
     now: number,
-  ): Promise<void> {
+  ): Promise<ModelRequestUsageUpdate> {
     const attempts = candidate.usageAttempts + 1;
-    const ids = [...new Set(candidate.attempts
-      .map((attempt) => attempt.tokensApiRequestId)
-      .filter((id): id is string => typeof id === "string" && id.length > 0))];
+    const ids = candidateIds(candidate);
     if (!ids.length) {
       // A request that never reached TokensAPI (transport failure, local error) has no billing
       // log to find: say so instead of showing zero usage as a success.
       const usage: ModelRequestUsage = {
         logs: [], totals: { ...EMPTY_USAGE_TOTALS }, missing: [], reason: "no_tokens_api_request_id", fetchedAt: now,
       };
-      this.store.saveUsage(candidate.requestId, "unavailable", usage, attempts, now, now);
-      return;
+      return { requestId: candidate.requestId, status: "unavailable", usage, attempts, fetchedAt: now, now };
     }
     const byId = new Map<string, ModelRequestUsageLog[]>();
     for (const log of candidate.usage?.logs ?? []) {
@@ -461,7 +492,7 @@ export class ModelUsageBackfill {
       ...(lastError ? { lastError } : {}),
       fetchedAt: now,
     };
-    this.store.saveUsage(candidate.requestId, status, usage, attempts, now, now);
+    return { requestId: candidate.requestId, status, usage, attempts, fetchedAt: now, now };
   }
 
   private async fetchLogsForRequestId(requestId: string, token: string): Promise<ModelRequestUsageLog[]> {
@@ -513,8 +544,12 @@ export class ModelUsageBackfill {
     if (this.batchLogs && now - this.batchLogs.at < this.tokenRefreshMs) {
       return { byId: this.batchLogs.byId, fetched: false };
     }
+    if (this.batchFailedAt !== undefined && now - this.batchFailedAt < this.tokenRefreshMs) {
+      return { byId: this.batchLogs?.byId ?? new Map(), fetched: false };
+    }
     const byId = await this.fetchTokenLogs(apiKey);
     this.batchLogs = { at: now, byId };
+    this.batchFailedAt = undefined;
     this.lastBatchError = undefined;
     return { byId, fetched: true };
   }
@@ -542,16 +577,63 @@ export class ModelUsageBackfill {
     const data = payload.data;
     const items = Array.isArray(data) ? data : recordValue(data)?.items;
     if (!Array.isArray(items)) throw new TokensApiLogError("unexpected_response");
-    const grouped = new Map<string, ModelRequestUsageLog[]>();
-    for (const item of items) {
-      const parsed = parseTokensApiLogItem(item, "");
-      if (!parsed || !parsed.tokensApiRequestId || (parsed.type !== 2 && parsed.type !== 5)) continue;
-      const list = grouped.get(parsed.tokensApiRequestId) ?? [];
-      list.push(parsed);
-      grouped.set(parsed.tokensApiRequestId, list);
+    return indexLogItems(items);
+  }
+
+  /** Recent /api/log/self page keyed by request_id; a cache hit avoids per-request lookups. */
+  private async selfLogsIndex(token: string, now: number): Promise<{ byId: Map<string, ModelRequestUsageLog[]>; fetched: boolean }> {
+    if (this.selfBatchLogs && now - this.selfBatchLogs.at < this.tokenRefreshMs) {
+      return { byId: this.selfBatchLogs.byId, fetched: false };
     }
-    for (const [id, logs] of grouped) grouped.set(id, dedupeLogs(logs));
-    return grouped;
+    if (this.selfBatchFailedAt !== undefined && now - this.selfBatchFailedAt < this.tokenRefreshMs) {
+      return { byId: this.selfBatchLogs?.byId ?? new Map(), fetched: false };
+    }
+    try {
+      const byId = await this.fetchRecentSelfLogs(token);
+      this.selfBatchLogs = { at: now, byId };
+      this.selfBatchFailedAt = undefined;
+      return { byId, fetched: true };
+    } catch (error) {
+      this.selfBatchFailedAt = now;
+      const code = error instanceof TokensApiLogError ? error.code : "fetch_failed";
+      if (this.lastBatchError !== `self:${code}`) {
+        this.lastBatchError = `self:${code}`;
+        this.log.warn({ error: code }, "recent TokensAPI self log fetch failed; falling back to exact lookups");
+      }
+      return { byId: this.selfBatchLogs?.byId ?? new Map(), fetched: false };
+    }
+  }
+
+  private async fetchRecentSelfLogs(token: string): Promise<Map<string, ModelRequestUsageLog[]>> {
+    const url = new URL(`${this.baseUrl}/api/log/self`);
+    url.searchParams.set("p", "1");
+    url.searchParams.set("page_size", String(this.pageSize));
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(this.userId ? { "new-api-user": this.userId } : {}),
+          accept: "application/json",
+        },
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "";
+      throw new TokensApiLogError(name === "TimeoutError" || name === "AbortError" ? "timeout" : "network");
+    }
+    if (!response.ok) throw new TokensApiLogError(`http_${response.status}`);
+    let body: unknown;
+    try { body = await response.json(); }
+    catch { throw new TokensApiLogError("invalid_json"); }
+    const payload = recordValue(body);
+    if (!payload) throw new TokensApiLogError("unexpected_response");
+    if (payload.success === false) throw new TokensApiLogError("api_error");
+    const data = payload.data;
+    const items = Array.isArray(data) ? data : recordValue(data)?.items;
+    if (!Array.isArray(items)) throw new TokensApiLogError("unexpected_response");
+    return indexLogItems(items);
   }
 }
 

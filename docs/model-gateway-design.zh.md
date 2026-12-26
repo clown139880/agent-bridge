@@ -231,7 +231,8 @@ agents:
 
 - 可选配置（Control Plane，缺失则禁用、行保持 `pending`、不报错也不打密钥）：
   - 首选：`TOKENSAPI_LOGS_BASE_URL`、`TOKENSAPI_USER_ID`、`TOKENSAPI_ACCESS_TOKEN_FILE`（优先）或 `TOKENSAPI_ACCESS_TOKEN`；使用 `GET /api/log/self?request_id=<id>&p=<page>&page_size=<n>`，请求头 `Authorization: Bearer <access token>` 与 `New-Api-User: <user id>`，按 `data.items` 分页（`total` / `page_size`）。
-  - 回退：没有个人 access token 时可用同一把 `sk-` API key：`TOKENSAPI_LOGS_BASE_URL` 加 `TOKENSAPI_API_KEY_FILE`（优先）或 `TOKENSAPI_API_KEY`；使用现有 `GET /api/log/token`（返回该 token 最近 1000 条日志），本地按 `request_id` 匹配，只保留 `type=2/5`。该接口有 20 次/20 分钟限流，因此批量索引默认至少 `TOKENSAPI_LOGS_TOKEN_REFRESH_MS=90000` 才刷新一次，且只在有到期候选时请求；缓存窗口内查不到的候选不消耗重试次数，等刷新后再算。
+  - 回退：没有个人 access token 时可用同一把 `sk-` API key：`TOKENSAPI_LOGS_BASE_URL` 加 `TOKENSAPI_API_KEY_FILE`（优先）或 `TOKENSAPI_API_KEY`；使用现有 `GET /api/log/token`（返回该 token 最近 1000 条日志），本地按 `request_id` 匹配，只保留 `type=2/5`。该接口有 20 次/20 分钟限流，因此批量索引默认至少 `TOKENSAPI_LOGS_TOKEN_REFRESH_MS=70000` 才刷新一次，且只在有到期候选时请求；失败后也按同一间隔再试，避免刷爆限流。缓存窗口内查不到的候选不消耗重试次数，等刷新后再算。
+  - 批量处理：一次批量抓取覆盖的所有到期候选在同一 tick 内本地匹配完成，并用单个 SQLite 事务写回（`saveUsages`），不再受 `maxRowsPerTick` 逐条限流；`maxRowsPerTick` 只限制 access token 模式下需要逐条精确回退查询的候选数。access token 模式也先抓一页最近 `/api/log/self` 建立 `request_id` 本地索引，命中就不发逐条请求，只有索引里没有的 id 才回退到 `request_id` 精确查询。
   - 可选节流/重试：`TOKENSAPI_LOGS_POLL_MS`、`TOKENSAPI_LOGS_TIMEOUT_MS`、`TOKENSAPI_LOGS_MAX_ATTEMPTS`、`TOKENSAPI_LOGS_RETRY_BASE_MS`、`TOKENSAPI_LOGS_RETRY_MAX_MS`、`TOKENSAPI_LOGS_TOKEN_REFRESH_MS`。
 - 对每条 `model_requests` 记录，取所有 attempt 的 `tokensApiRequestId`（去重），按上述模式异步查询日志，带超时。
 - 解析 new-api 响应：`type=2` 消费日志取 `input_tokens`/`prompt_tokens`/`completion_tokens`/`cache_tokens`+`cache_write_tokens`（合并为缓存总量）/`quota`/`model_name` 以及 `other`（JSON 字符串或对象）里的 `upstream_model_name`、`requested_model`、`is_model_mapped`；`type=5` 错误日志取 `content`、`other.status_code`/`status`、`other.error_type`、`other.error_code`。聚合多 attempt 的日志写 `usage_json`（logs + totals + missing + reason/lastError + fetchedAt）。

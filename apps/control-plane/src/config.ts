@@ -175,7 +175,7 @@ function modelObservabilityConfig() {
       accessTokenFile: tokensApiAccessTokenFile,
       apiKey: tokensApiApiKey,
       apiKeyFile: tokensApiApiKeyFile,
-      tokenRefreshMs: duration("TOKENSAPI_LOGS_TOKEN_REFRESH_MS", 90_000),
+      tokenRefreshMs: duration("TOKENSAPI_LOGS_TOKEN_REFRESH_MS", 70_000),
       billingRefreshMs: duration("TOKENSAPI_BILLING_REFRESH_MS", 600_000),
       pollMs: duration("TOKENSAPI_LOGS_POLL_MS", 15_000),
       timeoutMs: duration("TOKENSAPI_LOGS_TIMEOUT_MS", 10_000),

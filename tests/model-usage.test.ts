@@ -400,6 +400,60 @@ test("TokensAPI backfill retries with backoff, times out, marks unavailable and 
   } finally { await server?.close(); f.close(); }
 });
 
+test("token-scoped backfill resolves a whole batch in one tick regardless of maxRowsPerTick", async () => {
+  const f = fixture();
+  let server: MockLogServer | undefined;
+  try {
+    server = await startLogServer((url) => {
+      assert.equal(url.pathname, "/api/log/token");
+      const items = Array.from({ length: 30 }, (_, index) => ({
+        type: 2, request_id: `batch-${index}`, input_tokens: 10, completion_tokens: 2, quota: 3, model_name: "deepseek-v4.1-flash",
+      }));
+      return { body: { success: true, data: items } };
+    });
+    for (let index = 0; index < 30; index += 1) {
+      f.requests.upsertRequest(baseRequest({ requestId: `req-batch-${index}`, startedAt: 1000 + index,
+        tries: [{ provider: "relay-a", model: "ok", status: 200, tokensApiRequestId: `batch-${index}` }] }) as never);
+    }
+    const backfill = new ModelUsageBackfill({
+      store: f.requests, baseUrl: server.baseUrl, apiKey: "test-api-key",
+      tokenRefreshMs: 1000, maxRowsPerTick: 20, maxAttempts: 3, retryBaseMs: 100, retryMaxMs: 1000, log: silentLog,
+    });
+    assert.equal(await backfill.runOnce(1000), 30, "the cached batch is not capped at maxRowsPerTick");
+    assert.equal(server.calls.length, 1, "one HTTP call resolves all 30 rows");
+    assert.equal(f.requests.sessionRows("sess-1").every((row) => row.usageStatus === "done"), true);
+  } finally { await server?.close(); f.close(); }
+});
+
+test("access-token backfill resolves recent logs from one /api/log/self batch before exact lookups", async () => {
+  const f = fixture();
+  let server: MockLogServer | undefined;
+  try {
+    server = await startLogServer((url) => {
+      assert.equal(url.pathname, "/api/log/self");
+      const id = url.searchParams.get("request_id");
+      if (id) return { status: 500, body: { success: false, message: "exact lookup should not be needed" } };
+      return { body: { success: true, data: { items: [
+        { type: 2, request_id: "recent-1", input_tokens: 10, completion_tokens: 2, quota: 3 },
+        { type: 2, request_id: "recent-2", input_tokens: 20, completion_tokens: 4, quota: 6 },
+      ], total: 2 } } };
+    });
+    for (const id of ["recent-1", "recent-2"]) {
+      f.requests.upsertRequest(baseRequest({ requestId: `req-${id}`, tries: [
+        { provider: "relay-a", model: "ok", status: 200, tokensApiRequestId: id },
+      ] }) as never);
+    }
+    const backfill = new ModelUsageBackfill({
+      store: f.requests, baseUrl: server.baseUrl, accessToken: "test-access-token", userId: "42",
+      tokenRefreshMs: 1000, maxAttempts: 3, retryBaseMs: 100, retryMaxMs: 1000, log: silentLog,
+    });
+    assert.equal(await backfill.runOnce(1000), 2);
+    assert.equal(server.calls.length, 1, "both rows resolve from the single recent page");
+    assert.equal(server.calls[0]!.url.searchParams.get("request_id"), null);
+    assert.equal(f.requests.sessionRows("sess-1").every((row) => row.usageStatus === "done"), true);
+  } finally { await server?.close(); f.close(); }
+});
+
 test("parseTokensApiLogItem tolerates both string and object `other` payloads", () => {
   const fromString = parseTokensApiLogItem({
     type: 5, request_id: "r1", content: "err", other: JSON.stringify({ status: 429, error_type: "rate_limit", error_code: "too_many" }),

@@ -113,6 +113,15 @@ export interface ModelRequestUsageCandidate {
   usage: ModelRequestUsage | null;
 }
 
+export interface ModelRequestUsageUpdate {
+  requestId: string;
+  status: string;
+  usage: ModelRequestUsage;
+  attempts: number;
+  fetchedAt: number;
+  now?: number;
+}
+
 export interface ModelRequestLogCursor { inode: string | null; offset: number }
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -281,10 +290,28 @@ export class ModelRequestStore {
   }
 
   saveUsage(requestId: string, status: string, usage: ModelRequestUsage, attempts: number, fetchedAt: number, now = Date.now()): void {
-    this.db.prepare(`
+    this.saveUsages([{ requestId, status, usage, attempts, fetchedAt, now }]);
+  }
+
+  /** Write one usage-backfill batch in a single SQLite transaction (one fsync for all rows). */
+  saveUsages(updates: ModelRequestUsageUpdate[]): void {
+    if (!updates.length) return;
+    const statement = this.db.prepare(`
       UPDATE model_requests SET usage_status=?, usage_json=?, usage_attempts=?, usage_fetched_at=?, updated_at=?
       WHERE request_id=?
-    `).run(status, JSON.stringify(usage), attempts, fetchedAt, now, requestId);
+    `);
+    const inTransaction = this.db.isTransaction;
+    if (!inTransaction) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const update of updates) {
+        statement.run(update.status, JSON.stringify(update.usage), update.attempts, update.fetchedAt,
+          update.now ?? update.fetchedAt, update.requestId);
+      }
+      if (!inTransaction) this.db.exec("COMMIT");
+    } catch (error) {
+      if (!inTransaction) { try { this.db.exec("ROLLBACK"); } catch { /* ignore */ } }
+      throw error;
+    }
   }
 
   /** Newest requests for one session; limit=0 returns every row (summary aggregation). */
