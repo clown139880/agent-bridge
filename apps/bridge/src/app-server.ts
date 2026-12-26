@@ -23,6 +23,7 @@ import { attachmentNotice, materializeAttachment, type AttachmentFetcher } from 
 import { CodexDesktop, desktopAppTool } from "./codex-desktop.js";
 import type { MemoryBootstrapFetcher } from "./memory-bootstrap.js";
 import { CodexRuntimeResolver, type CodexRuntime } from "./codex-runtime.js";
+import { migrateCodexRolloutProvider } from "./codex-rollout.js";
 import { managedAppServerUrl, stopManagedAppServer } from "./managed-app-server.js";
 import { desktopCodexHome, endpointFile, processAlive, readEndpoint } from "./codex-desktop-host.js";
 
@@ -320,6 +321,20 @@ export class CodexAppServerAdapter implements AgentAdapter {
     const threadId = nativeSessionId ?? sessionId;
     await resolveProjectPath(projectPath, this.options.allowedRoots);
     if (!this.desktop || !await this.desktop.follow(threadId)) await this.ensureReady();
+    const managed = this.options.modelConfigDefault?.();
+    if (managed) {
+      let loaded = false;
+      try {
+        const list = await this.request<{ data?: string[] }>("thread/loaded/list", {});
+        loaded = Array.isArray(list.data) && list.data.includes(threadId);
+      } catch (error) {
+        log.debug({ error, threadId }, "Unable to list loaded Codex threads");
+      }
+      if (!loaded) {
+        const migration = migrateCodexRolloutProvider(threadId, managed.provider);
+        if (migration.changed) log.info({ threadId, previous: migration.previous, provider: managed.provider }, "Migrated persisted Codex thread provider to model gateway");
+      }
+    }
     await this.ensureThreadSubscribed(threadId);
   }
 
@@ -950,9 +965,12 @@ export class CodexAppServerAdapter implements AgentAdapter {
     const subscription = Promise.resolve().then(async () => {
       if (socket !== this.socket) throw new Error("App Server changed while subscribing to thread");
       const managed = this.options.modelConfigDefault?.();
-      const resumed = await this.request<{ thread: CodexThread }>("thread/resume", { threadId,
+      const resumed = await this.request<{ thread: CodexThread; modelProvider?: string }>("thread/resume", { threadId,
         ...(managed ? { model: managed.model, modelProvider: managed.provider } : {}) });
       if (socket !== this.socket) throw new Error("App Server changed while subscribing to thread");
+      if (managed && resumed.modelProvider && resumed.modelProvider !== managed.provider) {
+        throw new Error(`Codex thread ${threadId} is still loaded with provider ${resumed.modelProvider}; close the other Codex client and retry so it routes through the model gateway`);
+      }
       // Discovery was already published for a broadcast thread/started. Do
       // not overwrite a live turn with the resume response's older metadata.
       if (!this.threadsById.has(threadId)) await this.discoverThread(resumed.thread);

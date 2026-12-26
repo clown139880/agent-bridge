@@ -93,8 +93,9 @@ test("resuming a persisted thread overrides its saved provider and model with th
   internals.socket = { readyState: 1, close() {} };
   internals.request = async (method, params) => {
     calls.push({ method, params });
+    if (method === "thread/loaded/list") return { data: [] };
     if (method === "thread/resume") {
-      return { thread: { id: "old-thread", cwd: process.cwd(), status: { type: "idle" } } };
+      return { thread: { id: "old-thread", cwd: process.cwd(), status: { type: "idle" } }, modelProvider: "agent-bridge" };
     }
     return {};
   };
@@ -123,18 +124,19 @@ test("resumeSession revives a persisted thread after a Bridge restart with the m
   internals.socket = { readyState: 1, close() {} };
   internals.request = async (method, params) => {
     calls.push({ method, params });
+    if (method === "thread/loaded/list") return { data: [] };
     if (method === "thread/resume") {
-      return { thread: { id: "old-thread", cwd: process.cwd(), status: { type: "idle" } } };
+      return { thread: { id: "old-thread", cwd: process.cwd(), status: { type: "idle" } }, modelProvider: "agent-bridge" };
     }
     return {};
   };
 
   await adapter.resumeSession("old-thread", process.cwd(), "old-thread");
 
-  assert.deepEqual(calls, [{
-    method: "thread/resume",
-    params: { threadId: "old-thread", model: "gpt-6.3-astra", modelProvider: "agent-bridge" },
-  }]);
+  assert.deepEqual(calls, [
+    { method: "thread/loaded/list", params: {} },
+    { method: "thread/resume", params: { threadId: "old-thread", model: "gpt-6.3-astra", modelProvider: "agent-bridge" } },
+  ]);
 });
 
 test("a new run can resume a persisted thread and start its prompt as the next turn", async () => {
@@ -856,4 +858,29 @@ test("a Desktop turn on a Bridge-subscribed thread still streams, while Bridge-r
   assert.ok(!emitted.some((message) => message.type === "agent.completed"));
   internals.desktopScanner.stop();
   rmSync(root, { recursive: true, force: true });
+});
+
+test("migrateCodexRolloutProvider rewrites only the session_meta provider line", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { migrateCodexRolloutProvider } = await import("../apps/bridge/src/codex-rollout.js");
+  const root = mkdtempSync(join(tmpdir(), "codex-rollout-"));
+  try {
+    const dir = join(root, "2026", "11", "23");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "rollout-2026-11-23T09-20-37-old-thread.jsonl");
+    const meta = { timestamp: "2026-11-23T01:20:37.905Z", type: "session_meta", payload: { id: "old-thread", model_provider: "newapi", cli_version: "0.163.0" } };
+    const rest = `${JSON.stringify({ type: "turn_context", payload: { model: "gpt-6.2-astra" } })}\n${JSON.stringify({ type: "response_item", payload: { text: "中文内容保留" } })}\n`;
+    writeFileSync(file, `${JSON.stringify(meta)}\n${rest}`);
+    const result = migrateCodexRolloutProvider("old-thread", "agent-bridge", { sessionsDir: root });
+    assert.equal(result.changed, true);
+    assert.equal(result.previous, "newapi");
+    const lines = readFileSync(file, "utf8").split("\n");
+    assert.equal(JSON.parse(lines[0]).payload.model_provider, "agent-bridge");
+    assert.equal(`${lines.slice(1).join("\n")}`, rest);
+    assert.equal(migrateCodexRolloutProvider("old-thread", "agent-bridge", { sessionsDir: root }).changed, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

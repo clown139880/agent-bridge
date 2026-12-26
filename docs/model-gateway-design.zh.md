@@ -360,7 +360,7 @@ http_headers = { Authorization = "Bearer <gatewayKey>" }
   - **已实测** Codex 0.177.4 接受此 `http_headers = { Authorization = ... }` 写法，并把请求头带到上游（不用改动 `~/.codex/auth.json`）。实现后仍需用 mock 上游或 `codex exec` 做一次回归。
 - 编辑方式：保持注释和原格式（参考 `scripts/update-codex-model.py` 的语义校验思路）。建议新增根依赖 `smol-toml`（纯 JS）用于解析/语义比较，写入用按行定位顶层赋值和表段落的方式；每次修改后重新解析，确认无关字段语义未变。无法安全定位/格式不支持时返回 failed（附原因），不要用整文件重新序列化覆盖注释。处理 BOM 和 CRLF。
 - 还原：恢复备份中的 `model_provider`、`model`、`model_catalog_json`、active profile 的 `model`/`model_provider`（原来不存在则删除），并移除 `[model_providers.agent-bridge]` 表。兼容模型目录原本不存在、或被基线配置直接引用时，分别删除生成文件或恢复基线内容；保留备份中的其他配置及之后用户对无关项的修改。Codex 配置与目录文件按一对替换处理，任一文件写入或读回校验失败时都恢复另一文件。
-- **生效**：Codex CLI 新进程直接读取配置；Codex Desktop/共享 App Server 进程可能缓存旧配置，因此在 Windows/Desktop 场景结果置 `restartRequired: true`（不自动杀用户进程）。Bridge 管理的 app-server 在 model-config 处于 managed 时，会在 `thread/start` 和 `thread/resume` 里显式传 `model` 与 `modelProvider: "agent-bridge"`（`thread/resume` 的这两个字段是 Codex app-server 的线程配置覆盖），因此恢复旧会话也不会沿用 rollout 里保存的旧 `model_provider`（例如 `newapi`）而绕过网关；非 Bridge 管理的桌面/VSCode App Server 缓存旧配置或恢复旧线程时仍需重启客户端/新开会话。
+- **生效**：Codex CLI 新进程直接读取配置；Codex Desktop/共享 App Server 进程可能缓存旧配置，因此在 Windows/Desktop 场景结果置 `restartRequired: true`（不自动杀用户进程）。Bridge 管理的 app-server 在 model-config 处于 managed 时，会在 `thread/start` 里传 `model` 与 `modelProvider: "agent-bridge"`；恢复旧线程时 Codex 会拒绝把 `model_provider` 从旧值（如 `newapi`）改成 `agent-bridge`，所以 Bridge 会在线程未被加载时把 rollout 的 `session_meta` 中 `model_provider` 迁移为 `agent-bridge`，再以受管 `model`/`modelProvider` 调用 `thread/resume`。若旧线程仍被其他 Codex 客户端加载，Bridge 会明确报错要求先关闭该客户端，避免静默回退到旧上游；Bridge 重启后丢失内存会话时也会自动恢复持久化线程。非 Bridge 管理的桌面/VSCode App Server 缓存旧配置或恢复旧线程时仍需重启客户端/新开会话。
 
 ### 7.3 Claude（`claude-code`）
 
