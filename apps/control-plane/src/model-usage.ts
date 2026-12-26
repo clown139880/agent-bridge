@@ -1,11 +1,12 @@
 /**
  * Asynchronous TokensAPI usage backfill + the session model-usage API payload
  * (docs/model-gateway-design.zh.md §5.8/§5.9). The gateway records the upstream
- * X-Oneapi-Request-Id of every attempt; this service queries the existing new-api user log
- * endpoint (`GET /api/log/self?request_id=...`) with the operator's personal access token,
+ * X-Oneapi-Request-Id of every attempt; this service reads the existing new-api logs,
  * aggregates consumption (type 2) and error (type 5) logs, and stores the normalized result
- * in `model_requests`. TokensAPI itself is not modified and its credentials never leave
- * memory / the configured file.
+ * in `model_requests`. Preferred mode uses the operator's personal access token
+ * (`GET /api/log/self?request_id=...`, exact match). Without one it can fall back to the
+ * existing token log endpoint (`GET /api/log/token`, recent logs of the API key), matched
+ * locally by request_id. TokensAPI itself is not modified and credentials never reach disk.
  */
 import { readFileSync } from "node:fs";
 import {
@@ -17,7 +18,12 @@ export interface TokensApiLogsOptions {
   baseUrl: string;
   accessToken?: string;
   accessTokenFile?: string;
-  userId: string;
+  userId?: string;
+  /** Fallback mode when no user access token is available: the token-scoped log endpoint. */
+  apiKey?: string;
+  apiKeyFile?: string;
+  /** Minimum gap between token-scoped log fetches (new-api applies a critical rate limit). */
+  tokenRefreshMs?: number;
   pollMs?: number;
   timeoutMs?: number;
   maxAttempts?: number;
@@ -148,7 +154,10 @@ export class ModelUsageBackfill {
   private readonly baseUrl: string;
   private readonly accessToken?: string;
   private readonly accessTokenFile?: string;
-  private readonly userId: string;
+  private readonly apiKey?: string;
+  private readonly apiKeyFile?: string;
+  private readonly tokenRefreshMs: number;
+  private readonly userId?: string;
   private readonly pollMs: number;
   private readonly timeoutMs: number;
   private readonly maxAttempts: number;
@@ -162,6 +171,8 @@ export class ModelUsageBackfill {
   private stopped = true;
   private lastTokenError: string | undefined;
   private warnedDisabled = false;
+  private lastBatchError: string | undefined;
+  private batchLogs?: { at: number; byId: Map<string, ModelRequestUsageLog[]> };
 
   constructor(options: ModelUsageBackfillOptions) {
     this.store = options.store;
@@ -169,6 +180,9 @@ export class ModelUsageBackfill {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.accessToken = options.accessToken;
     this.accessTokenFile = options.accessTokenFile;
+    this.apiKey = options.apiKey;
+    this.apiKeyFile = options.apiKeyFile;
+    this.tokenRefreshMs = Math.max(1_000, options.tokenRefreshMs ?? 120_000);
     this.userId = options.userId;
     this.pollMs = options.pollMs ?? 15_000;
     this.timeoutMs = options.timeoutMs ?? 10_000;
@@ -205,19 +219,36 @@ export class ModelUsageBackfill {
   /** One bounded pass over due rows. Public so tests can step it deterministically. */
   async runOnce(now = Date.now()): Promise<number> {
     const token = this.resolveToken();
-    if (!token) {
+    const apiKey = token ? undefined : this.resolveApiKey();
+    if (!token && !apiKey) {
       if (!this.warnedDisabled) {
         this.warnedDisabled = true;
-        this.log.warn({}, "TokensAPI usage backfill is waiting: no accessible access token");
+        this.log.warn({}, "TokensAPI usage backfill is waiting: no access token or API key configured");
       }
       return 0;
     }
     const candidates = this.store.usageCandidates(this.maxAttempts, 500, { now, baseMs: this.retryBaseMs, maxMs: this.retryMaxMs });
+    if (!candidates.length) return 0;
+    let batchIndex: Map<string, ModelRequestUsageLog[]> | undefined;
+    if (!token) {
+      try { batchIndex = await this.tokenLogsIndex(apiKey!, now); }
+      catch (error) {
+        const code = error instanceof TokensApiLogError ? error.code : "fetch_failed";
+        if (this.lastBatchError !== code) {
+          this.lastBatchError = code;
+          this.log.warn({ error: code }, "token-scoped TokensAPI log fetch failed; retrying next tick");
+        }
+        return 0;
+      }
+    }
     let processed = 0;
     for (const candidate of candidates) {
       if (processed >= this.maxRowsPerTick) break;
       processed += 1;
-      await this.processCandidate(candidate, token, now);
+      const lookup = token
+        ? (id: string) => this.fetchLogsForRequestId(id, token)
+        : (id: string) => Promise.resolve(batchIndex!.get(id) ?? []);
+      await this.processCandidate(candidate, lookup, now);
     }
     return processed;
   }
@@ -237,15 +268,38 @@ export class ModelUsageBackfill {
     return this.accessToken?.trim() || undefined;
   }
 
+  private resolveApiKey(): string | undefined {
+    const file = this.apiKeyFile;
+    if (file) {
+      try {
+        const key = readFileSync(file, "utf8").trim();
+        if (key) return key;
+        this.noteApiKeyError("API key file is empty");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.noteApiKeyError(message);
+      }
+    }
+    return this.apiKey?.trim() || undefined;
+  }
+
   private noteTokenError(message: string): void {
     if (message === this.lastTokenError) return;
     this.lastTokenError = message;
     this.log.warn({ error: message }, "cannot read TOKENSAPI_ACCESS_TOKEN_FILE; usage backfill waits");
   }
 
+  private noteApiKeyError(message: string): void {
+    const key = `api-key:${message}`;
+    if (key === this.lastTokenError) return;
+    this.lastTokenError = key;
+    this.log.warn({ error: message }, "cannot read TOKENSAPI_API_KEY_FILE; usage backfill waits");
+  }
+
   private async processCandidate(
     candidate: ModelRequestUsageCandidate,
-    token: string, now: number,
+    logsForId: (id: string) => Promise<ModelRequestUsageLog[]>,
+    now: number,
   ): Promise<void> {
     const attempts = candidate.usageAttempts + 1;
     const ids = [...new Set(candidate.attempts
@@ -269,7 +323,7 @@ export class ModelUsageBackfill {
     let lastError: string | undefined;
     for (const id of ids) {
       try {
-        const logs = await this.fetchLogsForRequestId(id, token);
+        const logs = await logsForId(id);
         if (logs.length > 0) byId.set(id, logs);
       } catch (error) {
         lastError = error instanceof TokensApiLogError ? error.code : "fetch_failed";
@@ -313,7 +367,7 @@ export class ModelUsageBackfill {
           method: "GET",
           headers: {
             authorization: `Bearer ${token}`,
-            "new-api-user": this.userId,
+            ...(this.userId ? { "new-api-user": this.userId } : {}),
             accept: "application/json",
           },
           signal: AbortSignal.timeout(this.timeoutMs),
@@ -341,6 +395,50 @@ export class ModelUsageBackfill {
       if (total !== undefined && page * this.pageSize >= total) break;
     }
     return dedupeLogs(collected);
+  }
+
+  /** Recent token logs keyed by request_id; one request at most per tokenRefreshMs. */
+  private async tokenLogsIndex(apiKey: string, now: number): Promise<Map<string, ModelRequestUsageLog[]>> {
+    if (this.batchLogs && now - this.batchLogs.at < this.tokenRefreshMs) return this.batchLogs.byId;
+    const byId = await this.fetchTokenLogs(apiKey);
+    this.batchLogs = { at: now, byId };
+    this.lastBatchError = undefined;
+    return byId;
+  }
+
+  private async fetchTokenLogs(apiKey: string): Promise<Map<string, ModelRequestUsageLog[]>> {
+    const url = new URL(`${this.baseUrl}/api/log/token`);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "GET",
+        headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "";
+      throw new TokensApiLogError(name === "TimeoutError" || name === "AbortError" ? "timeout" : "network");
+    }
+    if (!response.ok) throw new TokensApiLogError(`http_${response.status}`);
+    let body: unknown;
+    try { body = await response.json(); }
+    catch { throw new TokensApiLogError("invalid_json"); }
+    const payload = recordValue(body);
+    if (!payload) throw new TokensApiLogError("unexpected_response");
+    if (payload.success === false) throw new TokensApiLogError("api_error");
+    const data = payload.data;
+    const items = Array.isArray(data) ? data : recordValue(data)?.items;
+    if (!Array.isArray(items)) throw new TokensApiLogError("unexpected_response");
+    const grouped = new Map<string, ModelRequestUsageLog[]>();
+    for (const item of items) {
+      const parsed = parseTokensApiLogItem(item, "");
+      if (!parsed || !parsed.tokensApiRequestId || (parsed.type !== 2 && parsed.type !== 5)) continue;
+      const list = grouped.get(parsed.tokensApiRequestId) ?? [];
+      list.push(parsed);
+      grouped.set(parsed.tokensApiRequestId, list);
+    }
+    for (const [id, logs] of grouped) grouped.set(id, dedupeLogs(logs));
+    return grouped;
   }
 }
 

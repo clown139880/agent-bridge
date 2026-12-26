@@ -276,6 +276,50 @@ test("TokensAPI backfill paginates, parses consumption + error logs, aggregates 
   } finally { await server?.close(); f.close(); }
 });
 
+test("TokensAPI backfill falls back to the token-scoped log endpoint using the API key", async () => {
+  const f = fixture();
+  let server: MockLogServer | undefined;
+  try {
+    let includeSecond = false;
+    server = await startLogServer((url) => {
+      const items = [
+        { type: 2, request_id: "tk-1", model_name: "deepseek-v4.1-flash", input_tokens: 11, output_tokens: 2, quota: 8 },
+        { type: 5, request_id: "tk-1", model_name: "gpt-6.3-astra", content: "status_code=500", other: { status_code: 500, error_type: "new_api_error" } },
+        { type: 1, request_id: "tk-1", model_name: "ignored-non-billing-type" },
+        ...(includeSecond ? [{ type: 2, request_id: "tk-2", input_tokens: 4, output_tokens: 1, quota: 2 }] : []),
+      ];
+      assert.equal(url.pathname, "/api/log/token");
+      return { body: { success: true, data: items } };
+    });
+    f.requests.upsertRequest(baseRequest({ requestId: "req-token", tries: [
+      { provider: "relay-a", model: "flaky", status: 500, tokensApiRequestId: "tk-1" },
+      { provider: "relay-a", model: "ok", status: 200, tokensApiRequestId: "tk-2" },
+    ] }) as never);
+    const backfill = new ModelUsageBackfill({
+      store: f.requests, baseUrl: server.baseUrl, apiKey: "test-api-key",
+      tokenRefreshMs: 1000, maxAttempts: 2, retryBaseMs: 100, retryMaxMs: 1000, timeoutMs: 500, log: silentLog,
+    });
+    assert.equal(await backfill.runOnce(1000), 1);
+    assert.equal(server.calls.length, 1, "one batched token log fetch for the whole tick");
+    assert.equal(server.calls[0]!.authorization, "Bearer test-api-key");
+    assert.equal(server.calls[0]!.user, undefined, "the token endpoint needs no user id header");
+    let row = f.requests.sessionRows("sess-1")[0]!;
+    assert.equal(row.usageStatus, "partial");
+    assert.deepEqual(row.usage?.missing, ["tk-2"]);
+    assert.equal(row.usage?.logs.length, 2, "billing types 2 and 5 are kept, type 1 is ignored");
+
+    // Inside the backoff window nothing is retried or fetched.
+    assert.equal(await backfill.runOnce(1050), 0, "still inside retry backoff");
+    includeSecond = true;
+    assert.equal(await backfill.runOnce(3000), 1);
+    assert.equal(server.calls.length, 2, "the cached token log list refreshes after tokenRefreshMs");
+    row = f.requests.sessionRows("sess-1")[0]!;
+    assert.equal(row.usageStatus, "done");
+    assert.deepEqual(row.usage?.totals, { inputTokens: 15, promptTokens: 0, completionTokens: 3, cacheTokens: 0, quota: 10, consumptionLogs: 2, errorLogs: 1 });
+    assert.ok(!JSON.stringify(row).includes("test-api-key"), "the API key never reaches the database");
+  } finally { await server?.close(); f.close(); }
+});
+
 test("TokensAPI backfill retries with backoff, times out, marks unavailable and leaves unconfigured rows pending", async () => {
   const f = fixture();
   let server: MockLogServer | undefined;

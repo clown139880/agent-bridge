@@ -153,9 +153,9 @@ export const config = {
 };
 
 /**
- * MODEL_GATEWAY_REQUEST_LOG is the same env name the gateway uses. TokensAPI backfill is
- * disabled (rows stay pending) unless the base URL, an access token (value or file) and the
- * numeric user id are all present. Secret values are never logged.
+ * MODEL_GATEWAY_REQUEST_LOG is the same env name the gateway uses. TokensAPI backfill needs
+ * the base URL plus either (preferred) a personal access token with the numeric user id, or
+ * an API key (value or file) for the token-scoped log endpoint. Secret values are never logged.
  */
 function modelObservabilityConfig() {
   const requestLogPath = process.env.MODEL_GATEWAY_REQUEST_LOG?.trim() || undefined;
@@ -163,12 +163,19 @@ function modelObservabilityConfig() {
   const tokensApiUserId = process.env.TOKENSAPI_USER_ID?.trim() || undefined;
   const tokensApiAccessToken = process.env.TOKENSAPI_ACCESS_TOKEN?.trim() || undefined;
   const tokensApiAccessTokenFile = process.env.TOKENSAPI_ACCESS_TOKEN_FILE?.trim() || undefined;
-  const tokensApi = tokensApiLogsBaseUrl && tokensApiUserId && (tokensApiAccessToken || tokensApiAccessTokenFile)
+  const tokensApiApiKey = process.env.TOKENSAPI_API_KEY?.trim() || undefined;
+  const tokensApiApiKeyFile = process.env.TOKENSAPI_API_KEY_FILE?.trim() || undefined;
+  const hasUserLogs = Boolean(tokensApiUserId && (tokensApiAccessToken || tokensApiAccessTokenFile));
+  const hasTokenLogs = Boolean(tokensApiApiKey || tokensApiApiKeyFile);
+  const tokensApi = tokensApiLogsBaseUrl && (hasUserLogs || hasTokenLogs)
     ? {
       baseUrl: tokensApiLogsBaseUrl,
       userId: tokensApiUserId,
       accessToken: tokensApiAccessToken,
       accessTokenFile: tokensApiAccessTokenFile,
+      apiKey: tokensApiApiKey,
+      apiKeyFile: tokensApiApiKeyFile,
+      tokenRefreshMs: duration("TOKENSAPI_LOGS_TOKEN_REFRESH_MS", 120_000),
       pollMs: duration("TOKENSAPI_LOGS_POLL_MS", 15_000),
       timeoutMs: duration("TOKENSAPI_LOGS_TIMEOUT_MS", 10_000),
       maxAttempts: integer("TOKENSAPI_LOGS_MAX_ATTEMPTS", 8),
