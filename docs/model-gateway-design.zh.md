@@ -388,7 +388,7 @@ http_headers = { Authorization = "Bearer <gatewayKey>" }
   }
   ```
   `models` 应包含 push 里 `models` 字段（即 registry 所有 `routes` 的 key，控制面排序后下发；以及 `agents.pi.model`，若不在 routes 中），使 Pi 的模型目录/切换器能看到；元数据优先用 push 里的 `catalog`，缺失时按 `{reasoning:true,input:["text"],contextWindow:262144,maxTokens:32768}` 默认值，或复用文件中相同 id 的其他 provider 条目的元数据。保留其他 provider 及其顺序；`providers.agent-bridge` 已存在时更新其字段并替换其 models 列表（不动其他 provider）。
-- **Bridge 运行时默认 provider**：Pi adapter 默认用 `PI_PROVIDER`/`PI_MODEL`；配置应用成功后，Bridge 需让**新启动/重启的 Pi 会话**默认使用 `--provider agent-bridge --model <desired.model>`（调用方显式传入 `provider/id` 时仍尊重显式选择）。实现方式：给 `PiAdapter` 增加可更新的默认值设置器（如 `setDefaultModel(provider, model)`），由 model-config 模块在成功应用后调用；还原时清除覆盖、回到配置/env 默认值。已有 Pi 进程/会话不强制打断（新会话或下次重建生效）。模型目录缓存 TTL 5 分钟，可在配置应用后让 Pi adapter 失效缓存以便控制面立即可见。
+- **Bridge 运行时默认 provider**：Pi adapter 默认用 `PI_PROVIDER`/`PI_MODEL`；配置应用成功后，Bridge 需让**新启动/重启的 Pi 会话**默认使用 `--provider agent-bridge --model <desired.model>`（调用方显式传入 `provider/id` 时仍尊重显式选择）。实现方式：给 `PiAdapter` 增加可更新的默认值设置器（如 `setDefaultModel(provider, model)`），由 model-config 模块在成功应用后调用；还原时清除覆盖、回到配置/env 默认值。**恢复旧 Pi 会话（`--session`）时也必须传受管默认 provider/model**，否则 pi 会从会话文件恢复旧的直连 provider，导致旧会话绕过网关且没有归属/用量记录；已有 Pi 进程/会话不强制打断（新会话或下次重建/重启生效）。模型目录缓存 TTL 5 分钟，可在配置应用后让 Pi adapter 失效缓存以便控制面立即可见。
 - JSON 格式：解析-修改-序列化（2 空格 + 末尾换行），原子写入；文件不存在可创建 `{ "providers": {} }` 再写入；非法 JSON 返回 failed。
 - 还原：恢复备份中的 `providers.agent-bridge`（原不存在则删除该 provider key），并清除 Bridge 运行时默认覆盖；其他 provider 保持不变。
 

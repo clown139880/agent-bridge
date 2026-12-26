@@ -103,6 +103,19 @@ test("a resumed session with no requested model lets pi restore the model its se
   assert.deepEqual([asked.provider, asked.model], ["mock", "model-b"], "a requested model still goes on the command line");
 });
 
+test("a resumed session uses the managed gateway default instead of restoring an old provider", async () => {
+  const adapter = new PiAdapter(
+    { command: MOCK_PI, provider: "mock", model: "model-a", sessionDir: tmpdir(), allowedRoots: [tmpdir()],
+      modelConfigDefault: () => ({ provider: "agent-bridge", model: "deepseek-v4.1-flash" }) },
+    (m) => emitMessages.push(m),
+  );
+  adapters.push(adapter);
+  await adapter.resumeSession("pi-old", tmpdir(), "01a0f3d5-73e7-7749-aca6-5582af00e733");
+  const launch = readCommands().find((c) => c.type === "launch") as Record<string, unknown>;
+  assert.deepEqual([launch.provider, launch.model], ["agent-bridge", "deepseek-v4.1-flash"]);
+  assert.equal(launch.session, "01a0f3d5-73e7-7749-aca6-5582af00e733");
+});
+
 test("every pi launch loads the attribution extension, even without MCP config", async () => {
   const adapter = makeAdapter("model-a");
   await adapter.startSession("run-attr", tmpdir());

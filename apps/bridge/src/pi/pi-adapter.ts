@@ -188,14 +188,16 @@ export class PiAdapter implements AgentAdapter {
     // a bare model id (or no model) falls back to the adapter-configured provider.
     // This mirrors the applyModel() convention so the launch path honours the
     // same provider-qualified model ids as runtime model switching.
-    // A resumed session without a requested model passes neither flag: pi then
-    // restores the model its session file last recorded, so a switch survives
-    // the process being reaped or the Bridge restarting.
-    const gatewayDefault = resumeNativeId ? undefined : this.options.modelConfigDefault?.();
+    // While the model gateway manages Pi, every launch (including a resume after a
+    // Bridge restart) must use the managed provider; otherwise old sessions restore
+    // a direct upstream provider from their session file and bypass the gateway.
+    // Without a managed default, a resumed session without a requested model passes
+    // neither flag: pi restores the model its session file last recorded.
+    const gatewayDefault = this.options.modelConfigDefault?.();
     const effectiveModel = model ?? gatewayDefault?.model ?? (resumeNativeId ? undefined : this.options.model);
     const launchProvider = effectiveModel?.includes("/")
       ? effectiveModel.slice(0, effectiveModel.indexOf("/"))
-      : effectiveModel || !resumeNativeId ? (gatewayDefault?.provider ?? this.options.provider) : undefined;
+      : effectiveModel ? (gatewayDefault?.provider ?? this.options.provider) : undefined;
     if (launchProvider) { args.push("--provider", launchProvider); }
     if (effectiveModel) {
       const launchModel = bareModelId(effectiveModel);
