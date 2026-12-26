@@ -70,15 +70,25 @@ export class TokensApiBilling {
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
-    void this.refresh();
-    this.timer = setInterval(() => void this.refresh(), this.refreshMs);
-    this.timer.unref();
+    this.schedule(0);
   }
 
   stop(): void {
     this.stopped = true;
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
     this.timer = undefined;
+  }
+
+  private schedule(delayMs: number): void {
+    clearTimeout(this.timer);
+    if (this.stopped) return;
+    this.timer = setTimeout(() => {
+      void this.refresh().then(() => {
+        // Retry sooner when we have no settings yet; once loaded, refresh slowly.
+        this.schedule(this.value ? this.refreshMs : 60_000);
+      });
+    }, delayMs);
+    this.timer.unref();
   }
 
   async refresh(now = Date.now()): Promise<ModelUsageBilling | undefined> {
