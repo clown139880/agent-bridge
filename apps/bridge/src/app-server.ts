@@ -315,6 +315,14 @@ export class CodexAppServerAdapter implements AgentAdapter {
     }
   }
 
+  /** Revive a persisted thread after a Bridge restart/self-update so later turns can resume it. */
+  async resumeSession(sessionId: string, projectPath: string, nativeSessionId?: string): Promise<void> {
+    const threadId = nativeSessionId ?? sessionId;
+    await resolveProjectPath(projectPath, this.options.allowedRoots);
+    if (!this.desktop || !await this.desktop.follow(threadId)) await this.ensureReady();
+    await this.ensureThreadSubscribed(threadId);
+  }
+
   async input(sessionId: string, text: string, model?: string, attachments?: AttachmentRef[]): Promise<void> {
     const desktopOwned = this.desktop && await this.desktop.follow(sessionId);
     if (!desktopOwned) await this.ensureReady();
