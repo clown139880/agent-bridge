@@ -14,6 +14,98 @@ import {
   type ModelRequestUsageLog, type ModelRequestUsageTotals, type ModelRequestRow,
 } from "@agent-bridge/database";
 
+export type TokensApiQuotaDisplayType = "USD" | "CNY" | "TOKENS" | "CUSTOM";
+
+/** TokensAPI's own currency display settings (from its public /api/status), never a local price table. */
+export interface ModelUsageBilling {
+  displayType: TokensApiQuotaDisplayType;
+  quotaPerUnit: number;
+  usdToCurrency: number;
+  symbol: string;
+  fetchedAt: number;
+}
+
+export function parseTokensApiStatusBilling(raw: unknown, fetchedAt = Date.now()): ModelUsageBilling | undefined {
+  const payload = recordValue(raw);
+  const data = recordValue(payload?.data) ?? payload;
+  if (!data) return undefined;
+  const quotaPerUnit = numberValue(data.quota_per_unit);
+  if (quotaPerUnit === undefined || quotaPerUnit <= 0) return undefined;
+  const rawType = stringValue(data.quota_display_type)?.toUpperCase();
+  let displayType: TokensApiQuotaDisplayType | undefined;
+  if (rawType === "USD" || rawType === "CNY" || rawType === "TOKENS" || rawType === "CUSTOM") {
+    displayType = rawType;
+  } else if (rawType === undefined && data.display_in_currency === false) {
+    displayType = "TOKENS";
+  }
+  displayType ??= "USD";
+  const usdExchange = numberValue(data.usd_exchange_rate) ?? 1;
+  const customRate = numberValue(data.custom_currency_exchange_rate) ?? 1;
+  const usdToCurrency = displayType === "CNY" ? usdExchange : displayType === "CUSTOM" ? customRate : 1;
+  const symbol = displayType === "USD" ? "$"
+    : displayType === "CNY" ? "¥"
+      : displayType === "CUSTOM" ? (stringValue(data.custom_currency_symbol) || "¤") : "";
+  return { displayType, quotaPerUnit, usdToCurrency, symbol, fetchedAt };
+}
+
+/** Polls TokensAPI's public /api/status for its quota display/currency settings (not a price table). */
+export class TokensApiBilling {
+  private value?: ModelUsageBilling;
+  private timer: NodeJS.Timeout | undefined;
+  private stopped = true;
+  private running = false;
+  private lastError: string | undefined;
+  private readonly timeoutMs: number;
+  private readonly refreshMs: number;
+  private readonly log: BackfillLog;
+
+  constructor(private readonly options: { baseUrl: string; timeoutMs?: number; refreshMs?: number; log?: BackfillLog }) {
+    this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.refreshMs = Math.max(30_000, options.refreshMs ?? 600_000);
+    this.log = options.log ?? { info() {}, warn() {} };
+  }
+
+  current(): ModelUsageBilling | undefined { return this.value; }
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    void this.refresh();
+    this.timer = setInterval(() => void this.refresh(), this.refreshMs);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  async refresh(now = Date.now()): Promise<ModelUsageBilling | undefined> {
+    if (this.running) return this.value;
+    this.running = true;
+    try {
+      const url = new URL(`${this.options.baseUrl.replace(/\/+$/, "")}/api/status`);
+      const response = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(this.timeoutMs) });
+      if (!response.ok) throw new Error(`http_${response.status}`);
+      const billing = parseTokensApiStatusBilling(await response.json(), now);
+      if (!billing) throw new Error("unexpected_response");
+      this.value = billing;
+      this.lastError = undefined;
+      return billing;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.lastError !== message) {
+        this.lastError = message;
+        this.log.warn({ error: message }, "cannot read TokensAPI billing display settings; showing raw quota");
+      }
+      return this.value;
+    } finally {
+      this.running = false;
+    }
+  }
+}
+
 export interface TokensApiLogsOptions {
   baseUrl: string;
   accessToken?: string;
@@ -24,6 +116,8 @@ export interface TokensApiLogsOptions {
   apiKeyFile?: string;
   /** Minimum gap between token-scoped log fetches (new-api applies a critical rate limit). */
   tokenRefreshMs?: number;
+  /** How often the public /api/status currency display settings are refreshed. */
+  billingRefreshMs?: number;
   pollMs?: number;
   timeoutMs?: number;
   maxAttempts?: number;
@@ -504,6 +598,8 @@ export interface SessionModelUsagePayload {
   sessionId: string;
   summary: ModelUsageSummary;
   requests: ModelUsageRequestItem[];
+  /** TokensAPI's own currency display settings, when readable; absent means show raw quota only. */
+  billing?: ModelUsageBilling;
 }
 
 /** A request fell back when more than one candidate actually hit an upstream. */
@@ -521,9 +617,10 @@ function usageStatusFor(counts: ModelUsageSummary["usage"]["counts"], total: num
   return "partial";
 }
 
-export function emptyModelUsagePayload(sessionId: string, backfillEnabled: boolean): SessionModelUsagePayload {
+export function emptyModelUsagePayload(sessionId: string, backfillEnabled: boolean, billing?: ModelUsageBilling): SessionModelUsagePayload {
   return {
     sessionId,
+    ...(billing ? { billing } : {}),
     summary: {
       requestCount: 0, servedCount: 0, failedCount: 0, clientAbortedCount: 0,
       fallbackCount: 0, cooldownSkipCount: 0, actualModels: [], requestedModels: [],
@@ -567,7 +664,7 @@ function requestItem(row: ModelRequestRow): ModelUsageRequestItem {
 }
 
 export function buildModelUsagePayload(
-  store: ModelRequestStore, sessionId: string, requestsLimit: number, backfillEnabled: boolean,
+  store: ModelRequestStore, sessionId: string, requestsLimit: number, backfillEnabled: boolean, billing?: ModelUsageBilling,
 ): SessionModelUsagePayload {
   const all = store.sessionRows(sessionId, 0);
   const counts = { pending: 0, partial: 0, done: 0, unavailable: 0 };
@@ -602,6 +699,7 @@ export function buildModelUsagePayload(
   const recent = store.sessionRows(sessionId, requestsLimit).map(requestItem);
   return {
     sessionId,
+    ...(billing ? { billing } : {}),
     summary: {
       requestCount: all.length,
       servedCount,

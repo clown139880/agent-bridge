@@ -84,8 +84,13 @@ export interface ModelUsageRequest {
     reason?: string; lastError?: string;
   };
 }
+export interface ModelUsageBilling {
+  displayType: "USD" | "CNY" | "TOKENS" | "CUSTOM";
+  quotaPerUnit: number; usdToCurrency: number; symbol: string; fetchedAt: number;
+}
 export interface SessionModelUsage {
   sessionId: string;
+  billing?: ModelUsageBilling;
   summary: {
     requestCount: number; servedCount: number; failedCount: number; clientAbortedCount: number;
     fallbackCount: number; cooldownSkipCount: number;

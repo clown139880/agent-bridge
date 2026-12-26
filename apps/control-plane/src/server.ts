@@ -50,7 +50,7 @@ import { CallNotices } from "./call-notices.js";
 import { compareBridgeVersions } from "./bridge-version.js";
 import { ModelConfigService, type ModelConfigServiceOptions } from "./model-config.js";
 import { ModelRequestLogTailer } from "./model-request-log.js";
-import { ModelUsageBackfill, type TokensApiLogsOptions } from "./model-usage.js";
+import { ModelUsageBackfill, TokensApiBilling, type TokensApiLogsOptions } from "./model-usage.js";
 import { CanvasService, type CanvasOptions } from "./canvas.js";
 import { PostDeployResumer } from "./post-deploy.js";
 import { createHttpApp, type HttpEnv } from "./http.js";
@@ -94,6 +94,7 @@ export class ControlPlane {
   private readonly modelRequests: ModelRequestStore;
   private readonly modelRequestLog?: ModelRequestLogTailer;
   private readonly modelUsage?: ModelUsageBackfill;
+  private readonly modelBilling?: TokensApiBilling;
   private readonly secrets?: SecretStore;
   private readonly toolReviewer?: ToolReviewer;
   /** Notices addressed `call:<who>`: call-bridge rings and reads them out. */
@@ -265,6 +266,12 @@ export class ControlPlane {
     }
     if (options.modelObservability?.tokensApi) {
       this.modelUsage = new ModelUsageBackfill({ store: this.modelRequests, ...options.modelObservability.tokensApi, log });
+      this.modelBilling = new TokensApiBilling({
+        baseUrl: options.modelObservability.tokensApi.baseUrl,
+        timeoutMs: options.modelObservability.tokensApi.timeoutMs,
+        refreshMs: options.modelObservability.tokensApi.billingRefreshMs,
+        log,
+      });
     } else if (options.modelObservability?.requestLogPath) {
       log.info("model usage backfill disabled: TokensAPI logs are not configured");
     }
@@ -302,6 +309,7 @@ export class ControlPlane {
       readToken: options.controlApiReadToken, writeToken: options.controlApiWriteToken, bridgeToken: options.bridgeToken,
       agents, memoryReviews: this.memoryReviews, conversations: this.conversations, automations: this.automations, journal, toolHub: this.toolHub,
       modelRequests: this.modelRequests, modelUsageBackfillEnabled: Boolean(this.modelUsage),
+      modelBilling: () => this.modelBilling?.current(),
       transcribe: options.transcribe && (secrets || options.transcribe.fallbackUrl) ? transcriber({ ...options.transcribe, secrets }) : undefined,
       onAllowSimilar: (pending, by) => this.learnFrom(pending, by),
       retitle: (sessionId) => this.retitle(sessionId),
@@ -368,6 +376,7 @@ export class ControlPlane {
     this.modelConfig?.start();
     this.modelRequestLog?.start();
     this.modelUsage?.start();
+    this.modelBilling?.start();
     this.events?.start();
     this.calls?.start();
     // Secret values never reach stored history or notices; refreshed hourly so a rotated key is covered.
@@ -428,6 +437,7 @@ export class ControlPlane {
     this.modelConfig?.stop();
     this.modelRequestLog?.stop();
     this.modelUsage?.stop();
+    this.modelBilling?.stop();
     this.events?.stop();
     this.calls?.stop();
     this.toolHub?.stop();

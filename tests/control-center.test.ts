@@ -607,13 +607,54 @@ test("the model usage panel shows honest sync states and metadata without mislea
   assert.match(withLogs, /fallback/);
   assert.match(withLogs, /冷却跳过/);
   assert.match(withLogs, /触发请求 oneapi-1/);
-  assert.match(withLogs, /TokensAPI oneapi-2/);
+  assert.match(withLogs, /TokensAPI.*oneapi-1/);
   assert.match(withLogs, /primary → ok/);
-  assert.match(withLogs, /输入 14/);
-  assert.match(withLogs, /quota 12/);
+  assert.match(withLogs, /输入.*14/);
+  assert.match(withLogs, /quota.*12/);
   assert.match(withLogs, /TokensAPI 上游模型 deepseek-upstream/);
   const bar = renderBar({ data: data({ status: "pending", backfillEnabled: false, resolvedRequests: 0 }, []) });
-  assert.match(bar, /实际 relay-a\/ok ×1/);
+  assert.match(bar, /实际 ok · 2 次/);
+  assert.doesNotMatch(bar, /×1/);
   assert.match(bar, /fallback 1/);
   assert.match(bar, /未配置计费同步/);
+
+  const billing = { displayType: "USD", quotaPerUnit: 500000, usdToCurrency: 1, symbol: "$", fetchedAt: 1 };
+  const large = render({
+    data: {
+      ...data({ status: "done", resolvedRequests: 2 }, []),
+      billing,
+      summary: {
+        ...baseSummary,
+        usage: {
+          status: "done", counts: { pending: 0, partial: 0, done: 2, unavailable: 0 }, backfillEnabled: true,
+          resolvedRequests: 2,
+          totals: { inputTokens: 8_980_467, promptTokens: 8_980_467, completionTokens: 37_372, cacheTokens: 8_814_144, quota: 135_514, consumptionLogs: 53, errorLogs: 0 },
+        },
+      },
+    },
+  });
+  assert.match(large, /8\.98M/);
+  assert.match(large, /37\.4K/);
+  assert.match(large, /8\.81M/);
+  assert.match(large, /98\.1%/);
+  assert.match(large, /\$0\.271/);
+  assert.match(large, />花费</);
+  assert.doesNotMatch(large, />quota</);
+  const tiny = render({ data: { ...data({ status: "done", resolvedRequests: 2 }, []), billing } });
+  assert.match(tiny, /\$0\.000024/);
+  const cny = render({
+    data: {
+      ...data({ status: "done", resolvedRequests: 2 }, []),
+      billing: { ...billing, displayType: "CNY", usdToCurrency: 7.3, symbol: "¥" },
+      summary: {
+        ...baseSummary,
+        usage: {
+          status: "done", counts: { pending: 0, partial: 0, done: 2, unavailable: 0 }, backfillEnabled: true, resolvedRequests: 2,
+          totals: { inputTokens: 1000, promptTokens: 1000, completionTokens: 100, cacheTokens: 500, quota: 500000, consumptionLogs: 1, errorLogs: 0 },
+        },
+      },
+    },
+  });
+  assert.match(cny, /¥7\.3/);
+  assert.match(cny, /50\.0%/);
 });

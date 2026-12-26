@@ -14,7 +14,7 @@ import { AgentControlSse, SseCursorError } from "./sse.js";
 import { ActionServiceError, SessionActionService } from "./session-actions.js";
 import type { Transcribe } from "../transcribe.js";
 import { ApiProblem, integerParam as integer, jsonBody, stringField as string, attachmentsField, uploadRequest } from "./validation.js";
-import { buildModelUsagePayload, emptyModelUsagePayload } from "../model-usage.js";
+import { buildModelUsagePayload, emptyModelUsagePayload, type ModelUsageBilling } from "../model-usage.js";
 
 /** Longer notices are split by the connector; this only bounds what one request may queue. */
 const NOTICE_MAX_CHARS = 20_000;
@@ -65,6 +65,8 @@ interface ApiOptions {
   modelRequests?: ModelRequestStore;
   /** Whether the TokensAPI usage backfill is configured; lets the UI tell "syncing" from "not configured". */
   modelUsageBackfillEnabled?: boolean;
+  /** TokensAPI public currency display settings (quota → money), when available. */
+  modelBilling?: () => ModelUsageBilling | undefined;
   sseKeepaliveMs: number; ssePollMs: number; sseMaxBackpressure: number; actionTimeoutMs: number; }
 
 function equalSecret(left: string, right: string): boolean {
@@ -723,9 +725,10 @@ export class AgentControlApi {
     if(!this.store.session(sessionId))throw new ApiProblem(404,"session_not_found","session not found");
     const enabled=this.options.modelUsageBackfillEnabled===true;
     const limit=integer(url.searchParams.get("limit"),"limit",20,1,100);
+    const billing=this.options.modelBilling?.();
     this.ok(response,this.options.modelRequests
-      ? buildModelUsagePayload(this.options.modelRequests,sessionId,limit,enabled)
-      : emptyModelUsagePayload(sessionId,enabled));
+      ? buildModelUsagePayload(this.options.modelRequests,sessionId,limit,enabled,billing)
+      : emptyModelUsagePayload(sessionId,enabled,billing));
   }
   /** The conversation view (packages/database/src/view.ts): snapshot pages, changes since a revision, older items, whole events. */
   private sessionView(url:URL,response:ServerResponse,sessionId:string,path:string):void{

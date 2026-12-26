@@ -298,9 +298,14 @@ details > summary.list-group { cursor: pointer; }
 .model-usage { margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--soft); font-size: .78rem; }
 .model-usage-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .model-usage-head strong { font-size: .82rem; }
-.model-usage-summary { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; }
-.model-usage-summary span { white-space: nowrap; }
 .model-usage-models { margin: 6px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.model-usage-models strong { color: var(--ink); }
+.model-usage-flags { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 6px; }
+.model-usage-metrics { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; }
+.model-metric { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.model-metric-label { color: var(--muted); font-size: .68rem; }
+.model-metric-value { font-weight: 650; font-variant-numeric: tabular-nums; }
+.model-metric-detail { color: var(--muted); font-size: .68rem; font-variant-numeric: tabular-nums; }
 .model-usage-state { padding: 1px 8px; border-radius: 999px; font-size: .68rem; color: var(--warning); background: color-mix(in srgb, var(--warning) 14%, transparent); }
 .model-usage-state.done { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .model-usage-state.unavailable, .model-usage-state.none { color: var(--muted); background: color-mix(in srgb, var(--muted) 14%, transparent); }
@@ -313,8 +318,9 @@ details > summary.list-group { cursor: pointer; }
 .model-badge.quiet { color: var(--muted); }
 .model-badge.warn { color: var(--danger); }
 .model-attempts { margin: 4px 0 0; padding-left: 18px; color: var(--muted); }
-.model-attempts li { margin: 1px 0; }
+.model-attempts li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin: 1px 0; }
 .model-attempt-target { color: var(--ink); }
 .model-error { color: var(--danger); margin-left: 6px; }
-.model-request-usage { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; overflow-wrap: anywhere; }
+.model-request-usage { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 4px; overflow-wrap: anywhere; }
+.model-request-metrics { font-variant-numeric: tabular-nums; }
 .model-error-line { margin: 4px 0 0; color: var(--danger); overflow-wrap: anywhere; }

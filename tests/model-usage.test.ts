@@ -7,7 +7,9 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { AgentControlStore, ModelRequestStore, Store } from "../packages/database/src/index.js";
 import { ModelRequestLogTailer } from "../apps/control-plane/src/model-request-log.js";
-import { ModelUsageBackfill, buildModelUsagePayload, parseTokensApiLogItem } from "../apps/control-plane/src/model-usage.js";
+import {
+  ModelUsageBackfill, buildModelUsagePayload, parseTokensApiLogItem, parseTokensApiStatusBilling,
+} from "../apps/control-plane/src/model-usage.js";
 import { AgentControlApi } from "../apps/control-plane/src/api/router.js";
 import { BridgeRegistry } from "../apps/control-plane/src/bridge-registry.js";
 
@@ -422,10 +424,11 @@ test("parseTokensApiLogItem tolerates both string and object `other` payloads", 
 // Read-only API
 // ---------------------------------------------------------------------------
 
-async function startApi(f: Fixture, options: { backfillEnabled?: boolean; limit?: number } = {}) {
+async function startApi(f: Fixture, options: { backfillEnabled?: boolean; limit?: number; billing?: any } = {}) {
   const api = new AgentControlApi(f.store, new AgentControlStore(f.store.db, { actionsMs: 1000, attachmentsMs: 1000 }), new BridgeRegistry(), {
     readToken: "read-token", writeToken: "write-token",
     modelRequests: f.requests, modelUsageBackfillEnabled: options.backfillEnabled === true,
+    modelBilling: () => options.billing,
     sseKeepaliveMs: 1000, ssePollMs: 1000, sseMaxBackpressure: 10, actionTimeoutMs: 1000,
   });
   const server = http.createServer((request, response) => {
@@ -493,7 +496,8 @@ test("GET /api/v1/sessions/:id/model-usage aggregates the session and returns me
     f.requests.saveUsage("req-cooldown", "done", usage(4, 2, 0, 3), 1, 10);
     // req-aborted stays pending (default).
 
-    const server = await startApi(f, { backfillEnabled: true });
+    const billing = { displayType: "USD" as const, quotaPerUnit: 500000, usdToCurrency: 1, symbol: "$", fetchedAt: 10 };
+    const server = await startApi(f, { backfillEnabled: true, billing });
     api = server;
     assert.equal((await server.get("/api/v1/sessions/sess-1/model-usage", null)).status, 401, "the API keeps its bearer-auth style");
     assert.equal((await server.get("/api/v1/sessions/sess-1/model-usage", "wrong")).status, 401);
@@ -502,6 +506,7 @@ test("GET /api/v1/sessions/:id/model-usage aggregates the session and returns me
     assert.equal(response.status, 200);
     const body = await response.json() as Record<string, any>;
     assert.equal(body.sessionId, "sess-1");
+    assert.deepEqual(body.billing, billing);
     const summary = body.summary;
     assert.equal(summary.requestCount, 4);
     assert.equal(summary.servedCount, 3);
@@ -563,6 +568,33 @@ test("summary counts a client-aborted request separately from an upstream failur
     assert.equal(payload.summary.servedCount, 0);
     assert.equal(payload.summary.failedCount, 0, "a client abort before an upstream answer is not an upstream failure");
     assert.equal(payload.summary.clientAbortedCount, 1);
+  } finally { f.close(); }
+});
+
+test("parseTokensApiStatusBilling uses TokensAPI's own currency display settings", () => {
+  const usd = parseTokensApiStatusBilling({ success: true, data: {
+    quota_per_unit: 500000, quota_display_type: "USD", usd_exchange_rate: 7.3,
+  } }, 123);
+  assert.deepEqual(usd, { displayType: "USD", quotaPerUnit: 500000, usdToCurrency: 1, symbol: "$", fetchedAt: 123 });
+  const cny = parseTokensApiStatusBilling({ data: {
+    quota_per_unit: 500000, quota_display_type: "CNY", usd_exchange_rate: 7.3,
+  } }, 123);
+  assert.equal(cny?.displayType, "CNY");
+  assert.equal(cny?.symbol, "¥");
+  assert.equal(cny?.usdToCurrency, 7.3);
+  const custom = parseTokensApiStatusBilling({ data: {
+    quota_per_unit: 500000, quota_display_type: "CUSTOM", custom_currency_symbol: "€", custom_currency_exchange_rate: 2,
+  } }, 123);
+  assert.deepEqual(custom, { displayType: "CUSTOM", quotaPerUnit: 500000, usdToCurrency: 2, symbol: "€", fetchedAt: 123 });
+  assert.equal(parseTokensApiStatusBilling({ data: { quota_per_unit: 500000, display_in_currency: false } })?.displayType, "TOKENS");
+  assert.equal(parseTokensApiStatusBilling({ data: { quota_per_unit: 0 } }), undefined);
+  assert.equal(parseTokensApiStatusBilling("garbage"), undefined);
+
+  const f = fixture();
+  try {
+    const billing = { displayType: "USD" as const, quotaPerUnit: 500000, usdToCurrency: 1, symbol: "$", fetchedAt: 1 };
+    const payload = buildModelUsagePayload(f.requests, "sess-billing", 20, true, billing);
+    assert.deepEqual(payload.billing, billing);
   } finally { f.close(); }
 });
 

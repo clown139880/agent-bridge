@@ -242,8 +242,9 @@ agents:
 
 - `GET /api/v1/sessions/:id/model-usage`（沿用现有 `/api/v1` 鉴权与浏览器同源入口，session 不存在按现有规范返回 404 `session_not_found`；支持 `?limit=`，默认 20，最大 100）。返回：
   - `summary`：请求数、成功/失败/客户端中断数、fallback 请求数（同一次请求里有多个真实 attempt）、冷却跳过次数、实际模型集合与次数、请求模型集合、用量同步状态（`none`/`pending`/`partial`/`done`/`unavailable` + 各状态计数 + `backfillEnabled` + `resolvedRequests`）和 tokens/cache/quota 合计。
+  - `billing`（可选）：控制面定时从 TokensAPI 公开 `GET /api/status` 读取其自身计费显示设置（`quota_per_unit`、`quota_display_type`、`usd_exchange_rate`/`custom_currency_exchange_rate`、币种符号），只用于把原始 quota 按其官方规则换算展示，不自建价格表或硬编码汇率；读不到时字段省略，界面只显示原始 quota。刷新间隔 `TOKENSAPI_BILLING_REFRESH_MS`（默认 10 分钟）。
   - `requests`：最近若干条请求明细（requested/served、finalStatus、stream、clientAborted、耗时、`fallback`、每个 attempt 的状态/耗时/错误/skipped/冷却触发 requestId/tokensApiRequestId、usage 状态/日志明细/缺失 id）。不返回 key、prompt、请求体或响应体。
-- Control Center 在现有会话详情页加入「模型与用量」区域（不新建独立页面、不做实时推送）：紧凑摘要行固定在输入框上方的底部 dock，始终可见（长会话自动滚到底部时不会被滚出屏幕），点击打开底部弹层看完整明细；打开会话即请求该 API，页面可见时每 ~12s 轮询，页面隐藏时暂停；要求诚实展示——用量尚未同步显示「同步中」，无可展示日志显示「暂无计费记录」，不显示误导性的 0 费用；quota 直接展示 TokensAPI 原始 quota，不自建价格表或汇率。DSH 插件不在本次范围（可复用同一 API）。
+- Control Center 在现有会话详情页加入「模型与用量」区域（不新建独立页面、不做实时推送）：紧凑摘要行固定在输入框上方的底部 dock，始终可见（长会话自动滚到底部时不会被滚出屏幕），点击打开底部弹层看完整明细；打开会话即请求该 API，页面可见时每 ~12s 轮询，页面隐藏时暂停；要求诚实展示——用量尚未同步显示「同步中」，无可展示日志显示「暂无计费记录」，不显示误导性的 0 费用。tokens 数量按 K/M/B 缩写（hover 的 title 保留精确值）；缓存显示占输入的百分比；有 `billing` 时把 quota 按 TokensAPI 自己的规则换成金额（USD `quota/quota_per_unit`、CNY 再乘 `usd_exchange_rate`、CUSTOM 乘 `custom_currency_exchange_rate`、TOKENS 保持原始数量），原始 quota 留在 title 里；没有 `billing` 时只显示原始 quota，不自建价格表或汇率。摘要行实际模型只显示模型名与总次数，不再重复 `×N` 与总数；单次成功 attempt 不再重复列出，只展开多 attempt/失败/冷却跳过；每行模型不重复显示 `请求模型 → 同模型`，耗时用 ms/s 缩写，错误日志去掉重复的 `status_code=` 前缀。DSH 插件不在本次范围（可复用同一 API）。
 
 ## 6. 路由表与控制面下发
 
@@ -253,7 +254,7 @@ agents:
 - `MODEL_GATEWAY_URL`：各机器访问网关的基地址（例如 `http://<control-plane-host>:8788`），用于写入 agent 配置；未设置时不启用下发。
 - `MODEL_GATEWAY_KEY_FILE` / `MODEL_GATEWAY_KEY`：本地网关 key（文件优先）；未提供时记 warn 并跳过下发（不要下发空 key）。
 - `MODEL_GATEWAY_REQUEST_LOG`（可选）：与网关同名，指向网关写的 JSONL；未设置则不 tail。`MODEL_GATEWAY_REQUEST_LOG_POLL_MS`（默认 2000）可调 tail 周期。
-- `TOKENSAPI_LOGS_BASE_URL`、`TOKENSAPI_USER_ID`、`TOKENSAPI_ACCESS_TOKEN_FILE` / `TOKENSAPI_ACCESS_TOKEN`（可选，全部满足才启用用量回填；缺省则行保持 `pending`）。相关节流 env 见 §5.8。
+- `TOKENSAPI_LOGS_BASE_URL`、`TOKENSAPI_USER_ID`、`TOKENSAPI_ACCESS_TOKEN_FILE` / `TOKENSAPI_ACCESS_TOKEN`（可选，全部满足才启用用量回填；缺省则行保持 `pending`）。相关节流 env 见 §5.8；`TOKENSAPI_BILLING_REFRESH_MS` 控制 `/api/status` 币种显示设置刷新间隔（默认 600000）。
 
 ### 6.2 协议消息（`packages/protocol`）
 
