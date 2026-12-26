@@ -1,4 +1,5 @@
-import { closeSync, fstatSync, openSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -101,4 +102,38 @@ export function migrateCodexRolloutProvider(threadId: string, provider: string, 
   }
   renameSync(temp, file);
   return { changed: true, file, previous };
+}
+
+/** Codex also records the provider in its state SQLite `threads` table and uses that on resume. */
+export function migrateCodexThreadProvider(threadId: string, provider: string, options: { codexHome?: string } = {}): boolean {
+  const home = options.codexHome || process.env.CODEX_HOME || join(homedir(), ".codex");
+  let versions: string[];
+  try {
+    versions = readdirSync(home).filter((name) => /^state_\d+\.sqlite$/.test(name));
+  } catch {
+    return false;
+  }
+  const latest = versions.sort((a, b) => Number(b.match(/\d+/)?.[0]) - Number(a.match(/\d+/)?.[0]))[0];
+  if (!latest) return false;
+  const file = join(home, latest);
+  if (!existsSync(file)) return false;
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    const hasTable = db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'threads'").get();
+    if (!hasTable) return false;
+    const row = db.prepare("SELECT model_provider FROM threads WHERE id = ?").get(threadId) as { model_provider?: string } | undefined;
+    if (!row || row.model_provider === provider) return false;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("UPDATE threads SET model_provider = ? WHERE id = ?").run(provider, threadId);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    return true;
+  } finally {
+    db.close();
+  }
 }

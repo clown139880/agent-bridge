@@ -23,7 +23,7 @@ import { attachmentNotice, materializeAttachment, type AttachmentFetcher } from 
 import { CodexDesktop, desktopAppTool } from "./codex-desktop.js";
 import type { MemoryBootstrapFetcher } from "./memory-bootstrap.js";
 import { CodexRuntimeResolver, type CodexRuntime } from "./codex-runtime.js";
-import { migrateCodexRolloutProvider } from "./codex-rollout.js";
+import { migrateCodexRolloutProvider, migrateCodexThreadProvider } from "./codex-rollout.js";
 import { managedAppServerUrl, stopManagedAppServer } from "./managed-app-server.js";
 import { desktopCodexHome, endpointFile, processAlive, readEndpoint } from "./codex-desktop-host.js";
 
@@ -332,7 +332,11 @@ export class CodexAppServerAdapter implements AgentAdapter {
       }
       if (!loaded) {
         const migration = migrateCodexRolloutProvider(threadId, managed.provider);
-        if (migration.changed) log.info({ threadId, previous: migration.previous, provider: managed.provider }, "Migrated persisted Codex thread provider to model gateway");
+        const dbChanged = migrateCodexThreadProvider(threadId, managed.provider);
+        if (migration.changed || dbChanged) {
+          log.info({ threadId, previous: migration.previous, provider: managed.provider, rollout: migration.changed, stateDb: dbChanged },
+            "Migrated persisted Codex thread provider to model gateway");
+        }
       }
     }
     await this.ensureThreadSubscribed(threadId);

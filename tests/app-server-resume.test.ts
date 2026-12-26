@@ -864,7 +864,8 @@ test("migrateCodexRolloutProvider rewrites only the session_meta provider line",
   const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { migrateCodexRolloutProvider } = await import("../apps/bridge/src/codex-rollout.js");
+  const { migrateCodexRolloutProvider, migrateCodexThreadProvider } = await import("../apps/bridge/src/codex-rollout.js");
+  const { DatabaseSync } = await import("node:sqlite");
   const root = mkdtempSync(join(tmpdir(), "codex-rollout-"));
   try {
     const dir = join(root, "2026", "11", "23");
@@ -880,6 +881,15 @@ test("migrateCodexRolloutProvider rewrites only the session_meta provider line",
     assert.equal(JSON.parse(lines[0]).payload.model_provider, "agent-bridge");
     assert.equal(`${lines.slice(1).join("\n")}`, rest);
     assert.equal(migrateCodexRolloutProvider("old-thread", "agent-bridge", { sessionsDir: root }).changed, false);
+    const db = new DatabaseSync(join(root, "state_5.sqlite"));
+    db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT NOT NULL)");
+    db.prepare("INSERT INTO threads (id, model_provider) VALUES (?, ?)").run("old-thread", "newapi");
+    db.close();
+    assert.equal(migrateCodexThreadProvider("old-thread", "agent-bridge", { codexHome: root }), true);
+    assert.equal(migrateCodexThreadProvider("old-thread", "agent-bridge", { codexHome: root }), false);
+    const check = new DatabaseSync(join(root, "state_5.sqlite"), { readOnly: true });
+    assert.equal((check.prepare("SELECT model_provider FROM threads WHERE id = ?").get("old-thread") as { model_provider: string }).model_provider, "agent-bridge");
+    check.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
