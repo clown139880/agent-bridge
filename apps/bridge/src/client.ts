@@ -132,6 +132,7 @@ export class BridgeClient {
         desktopReplayExisting: options.desktopReplayExisting,
         fetchAttachment: makeAttachmentFetcher(options.url, options.token),
         memoryBootstrap,
+        modelConfigDefault: () => this.options.modelConfig?.codexDefault(),
         reconnectMs: options.reconnectMs,
       }, this.adapterEmit("codex-cli")));
     }

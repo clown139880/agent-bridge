@@ -196,6 +196,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
       fetchAttachment?: AttachmentFetcher;
       /** Core memory for a new thread's developer instructions. */
       memoryBootstrap?: MemoryBootstrapFetcher;
+      /** Managed Codex provider/model; resumed threads with old metadata must still use the gateway. */
+      modelConfigDefault?: () => { provider: string; model: string } | undefined;
       runtimeResolver?: Pick<CodexRuntimeResolver, "resolve" | "healthy">;
     },
     private readonly emit: (message: BridgeToControlMessage) => void,
@@ -298,7 +300,11 @@ export class CodexAppServerAdapter implements AgentAdapter {
       if (desktopThread) return desktopThread;
       await this.ensureRuntimeForNewWork(requestId);
       const memory = await this.options.memoryBootstrap?.(cwd, memoryScope);
-      const result = await this.request<{ thread: CodexThread }>("thread/start", { cwd, ...(model ? { model } : {}),
+      const managed = this.options.modelConfigDefault?.();
+      const threadModel = model ?? managed?.model;
+      const result = await this.request<{ thread: CodexThread }>("thread/start", { cwd,
+        ...(threadModel ? { model: threadModel } : {}),
+        ...(managed ? { modelProvider: managed.provider } : {}),
         ...(memory ? { developerInstructions: memory } : {}) });
       this.subscribedThreads.add(result.thread.id);
       await this.discoverThread(result.thread, prompt, requestId);
@@ -935,7 +941,9 @@ export class CodexAppServerAdapter implements AgentAdapter {
     // produce another thread/started notification on this connection.
     const subscription = Promise.resolve().then(async () => {
       if (socket !== this.socket) throw new Error("App Server changed while subscribing to thread");
-      const resumed = await this.request<{ thread: CodexThread }>("thread/resume", { threadId });
+      const managed = this.options.modelConfigDefault?.();
+      const resumed = await this.request<{ thread: CodexThread }>("thread/resume", { threadId,
+        ...(managed ? { model: managed.model, modelProvider: managed.provider } : {}) });
       if (socket !== this.socket) throw new Error("App Server changed while subscribing to thread");
       // Discovery was already published for a broadcast thread/started. Do
       // not overwrite a live turn with the resume response's older metadata.

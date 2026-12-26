@@ -313,6 +313,7 @@ test("pi: providers.agent-bridge is merged from routes and catalog, revert remov
   assert.deepEqual(provider.models[0].contextWindow, 262144);
   assert.deepEqual(provider.models[1].contextWindow, 262144, "routes without metadata get the defaults");
   assert.deepEqual(manager.piDefault(), { provider: PI_PROVIDER, model: "qwen4" });
+  assert.equal(manager.codexDefault(), undefined, "unrelated agents keep their existing defaults");
   await manager.handlePush(push({}));
   const back = JSON.parse(fs.readFileSync(piFile(box.dir), "utf8"));
   assert.equal(back.providers[PI_PROVIDER], undefined, "provider absent from the baseline is deleted");
@@ -342,6 +343,7 @@ test("state and results: revision is tracked and no secret leaks into state or f
   const box = sandbox();
   const manager = new ModelConfigManager();
   const result = await manager.handlePush(push({ "codex-cli": { model: "fast" }, "claude-code": { model: "sonnet" }, pi: { model: "qwen4" } }));
+  assert.deepEqual(manager.codexDefault(), { provider: "agent-bridge", model: "fast" });
   assert.equal(result.type, "model_config.result");
   assert.equal(result.revision, "rev-1");
   assert.deepEqual(result.results.map((r) => r.agent).sort(), ["claude-code", "codex-cli", "pi"]);

@@ -77,6 +77,36 @@ test("input resumes a persisted thread before starting a turn", async () => {
   });
 });
 
+test("resuming a persisted thread overrides its saved provider and model with the managed gateway ones", async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const adapter = new CodexAppServerAdapter({
+    command: "codex", url: "ws://127.0.0.1:4500", allowedRoots: [process.cwd()],
+    manageServer: false, reconnectMs: 3_000,
+    modelConfigDefault: () => ({ provider: "agent-bridge", model: "gpt-6.3-astra" }),
+  }, () => {});
+  const internals = adapter as unknown as {
+    readyPromise: Promise<void>;
+    socket: { readyState: number; close(): void };
+    request(method: string, params: Record<string, unknown>): Promise<unknown>;
+  };
+  internals.readyPromise = Promise.resolve();
+  internals.socket = { readyState: 1, close() {} };
+  internals.request = async (method, params) => {
+    calls.push({ method, params });
+    if (method === "thread/resume") {
+      return { thread: { id: "old-thread", cwd: process.cwd(), status: { type: "idle" } } };
+    }
+    return {};
+  };
+
+  await adapter.input("old-thread", "continue");
+
+  assert.deepEqual(calls[0], {
+    method: "thread/resume",
+    params: { threadId: "old-thread", model: "gpt-6.3-astra", modelProvider: "agent-bridge" },
+  });
+});
+
 test("a new run can resume a persisted thread and start its prompt as the next turn", async () => {
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const emitted: BridgeToControlMessage[] = [];

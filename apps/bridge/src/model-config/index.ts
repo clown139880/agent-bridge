@@ -6,7 +6,7 @@ import fs from "node:fs";
 import type { ModelConfigAgent, ModelConfigAgentResult, ModelConfigPushMessage, ModelConfigResultMessage } from "@agent-bridge/protocol";
 import { codexConfigPath, claudeSettingsPath, piModelsPath } from "./paths.js";
 import { StateStore, type AgentState } from "./state.js";
-import { applyCodex, revertCodex } from "./codex.js";
+import { applyCodex, CODEX_PROVIDER, revertCodex } from "./codex.js";
 import { applyClaude, revertClaude } from "./claude.js";
 import { applyPi, revertPi, PI_PROVIDER } from "./pi.js";
 
@@ -43,6 +43,13 @@ export class ModelConfigManager {
   piDefault(): { provider: string; model: string } | undefined {
     const record = this.state.get("pi");
     if (record?.mode === "managed" && record.model) return { provider: PI_PROVIDER, model: record.model };
+    return undefined;
+  }
+
+  /** Managed Codex provider/model used to override persisted thread metadata on resume. */
+  codexDefault(): { provider: string; model: string } | undefined {
+    const record = this.state.get("codex-cli");
+    if (record?.mode === "managed" && record.model) return { provider: CODEX_PROVIDER, model: record.model };
     return undefined;
   }
 
