@@ -308,12 +308,17 @@ test("TokensAPI backfill falls back to the token-scoped log endpoint using the A
     assert.deepEqual(row.usage?.missing, ["tk-2"]);
     assert.equal(row.usage?.logs.length, 2, "billing types 2 and 5 are kept, type 1 is ignored");
 
-    // Inside the backoff window nothing is retried or fetched.
-    assert.equal(await backfill.runOnce(1050), 0, "still inside retry backoff");
+    // While the cached list is fresh, a missing id waits instead of burning attempts.
+    f.requests.upsertRequest(baseRequest({ requestId: "req-late", startedAt: 2000, tries: [
+      { provider: "relay-a", model: "ok", status: 200, tokensApiRequestId: "tk-late" },
+    ] }) as never);
+    assert.equal(await backfill.runOnce(1100), 0);
+    assert.equal(f.requests.sessionRows("sess-1").find((r) => r.requestId === "req-late")?.usageAttempts, 0,
+      "a cache-window miss does not consume an attempt");
     includeSecond = true;
-    assert.equal(await backfill.runOnce(3000), 1);
+    assert.equal(await backfill.runOnce(3000), 2, "the refresh fetches once and processes both due rows");
     assert.equal(server.calls.length, 2, "the cached token log list refreshes after tokenRefreshMs");
-    row = f.requests.sessionRows("sess-1")[0]!;
+    row = f.requests.sessionRows("sess-1").find((r) => r.requestId === "req-token")!;
     assert.equal(row.usageStatus, "done");
     assert.deepEqual(row.usage?.totals, { inputTokens: 15, promptTokens: 0, completionTokens: 3, cacheTokens: 0, quota: 10, consumptionLogs: 2, errorLogs: 1 });
     assert.ok(!JSON.stringify(row).includes("test-api-key"), "the API key never reaches the database");

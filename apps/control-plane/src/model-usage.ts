@@ -229,9 +229,9 @@ export class ModelUsageBackfill {
     }
     const candidates = this.store.usageCandidates(this.maxAttempts, 500, { now, baseMs: this.retryBaseMs, maxMs: this.retryMaxMs });
     if (!candidates.length) return 0;
-    let batchIndex: Map<string, ModelRequestUsageLog[]> | undefined;
+    let batch: { byId: Map<string, ModelRequestUsageLog[]>; fetched: boolean } | undefined;
     if (!token) {
-      try { batchIndex = await this.tokenLogsIndex(apiKey!, now); }
+      try { batch = await this.tokenLogsIndex(apiKey!, now); }
       catch (error) {
         const code = error instanceof TokensApiLogError ? error.code : "fetch_failed";
         if (this.lastBatchError !== code) {
@@ -244,10 +244,17 @@ export class ModelUsageBackfill {
     let processed = 0;
     for (const candidate of candidates) {
       if (processed >= this.maxRowsPerTick) break;
+      if (batch && !batch.fetched) {
+        // Reusing a cached token-log list: do not burn retry attempts on logs that may
+        // simply have been written after the cache was fetched; wait for the refresh.
+        const missingNow = candidate.attempts.some((attempt) => attempt.tokensApiRequestId
+          && !batch!.byId.has(attempt.tokensApiRequestId));
+        if (missingNow) continue;
+      }
       processed += 1;
       const lookup = token
         ? (id: string) => this.fetchLogsForRequestId(id, token)
-        : (id: string) => Promise.resolve(batchIndex!.get(id) ?? []);
+        : (id: string) => Promise.resolve(batch!.byId.get(id) ?? []);
       await this.processCandidate(candidate, lookup, now);
     }
     return processed;
@@ -398,12 +405,14 @@ export class ModelUsageBackfill {
   }
 
   /** Recent token logs keyed by request_id; one request at most per tokenRefreshMs. */
-  private async tokenLogsIndex(apiKey: string, now: number): Promise<Map<string, ModelRequestUsageLog[]>> {
-    if (this.batchLogs && now - this.batchLogs.at < this.tokenRefreshMs) return this.batchLogs.byId;
+  private async tokenLogsIndex(apiKey: string, now: number): Promise<{ byId: Map<string, ModelRequestUsageLog[]>; fetched: boolean }> {
+    if (this.batchLogs && now - this.batchLogs.at < this.tokenRefreshMs) {
+      return { byId: this.batchLogs.byId, fetched: false };
+    }
     const byId = await this.fetchTokenLogs(apiKey);
     this.batchLogs = { at: now, byId };
     this.lastBatchError = undefined;
-    return byId;
+    return { byId, fetched: true };
   }
 
   private async fetchTokenLogs(apiKey: string): Promise<Map<string, ModelRequestUsageLog[]>> {
